@@ -1,0 +1,13 @@
+# Основные зависимости. Установка: py -3.12 -m pip install -r requirements.txt
+ollama
+numpy
+torch          # нужна любая сборка; русский голос Silero считает на процессоре
+sounddevice
+fastapi
+uvicorn
+pywebview      # окно приложения; без него интерфейс откроется в браузере
+ddgs           # команда /поиск (DuckDuckGo)
+openpyxl       # таблицы .xlsx
+pypdf          # PDF с текстом
+python-docx    # рефераты и доклады в Word (/реферат)
+pillow         # /фото, /документ: подготовка картинок

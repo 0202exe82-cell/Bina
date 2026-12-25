@@ -1,0 +1,3 @@
+idle.vrma — анимация простоя из Project AIRI (moeru-ai/airi, MIT License, Copyright (c) 2024-PRESENT Neko Ayaka),
+пакет stage-ui-three/src/assets/vrm/animations/idle_loop.vrma, коммит 597319c.
+Используется, только если в BinaApp\avatar\anim нет своей idle-анимации.

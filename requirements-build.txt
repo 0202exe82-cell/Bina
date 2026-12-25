@@ -1,0 +1,14 @@
+# Зависимости для сборки Bina.exe (ставятся в отдельное окружение .build-venv скриптом build_exe.py).
+# torch ставится отдельно, сборкой для процессора: голос Silero считает на CPU, а сборка выходит меньше на ~2 ГБ.
+ollama
+numpy
+sounddevice
+fastapi
+uvicorn
+pywebview
+ddgs
+openpyxl
+pypdf
+python-docx
+pillow
+pyinstaller>=6.0

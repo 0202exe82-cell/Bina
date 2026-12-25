@@ -1,0 +1,1416 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Бина — аватар</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; user-select: none; }
+  body.box { background: #161a22; border-radius: 14px; }
+  canvas { display: block; transition: opacity .25s; }
+  #bubble { position: absolute; max-width: 300px; padding: 9px 12px; border-radius: 12px; display: none;
+    background: rgba(18, 22, 30, .93); color: #e9eef4; border: 1px solid rgba(90, 210, 220, .35);
+    font: 14px/1.45 "Segoe UI", sans-serif; pointer-events: none; white-space: pre-wrap; }
+  #ask { position: absolute; display: none; }
+  #ask input { width: 260px; padding: 8px 10px; border-radius: 10px; border: 1px solid rgba(90, 210, 220, .5);
+    background: rgba(18, 22, 30, .96); color: #e9eef4; font: 14px "Segoe UI", sans-serif; outline: none; }
+  #menu { position: absolute; display: none; background: rgba(18, 22, 30, .96); border-radius: 10px;
+    border: 1px solid rgba(90, 210, 220, .35); padding: 4px; font: 13px "Segoe UI", sans-serif; }
+  #menu div { padding: 6px 12px; color: #e9eef4; border-radius: 6px; cursor: default; }
+  #menu div:hover { background: rgba(90, 210, 220, .18); }
+  #hint { position: absolute; left: 8px; top: 8px; color: #8fa3b5; font: 12px "Segoe UI", sans-serif; display: none; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "/avatar/cdn/three@0.169.0/build/three.module.js",
+  "three/addons/": "/avatar/cdn/three@0.169.0/examples/jsm/",
+  "@pixiv/three-vrm": "/avatar/cdn/@pixiv/three-vrm@3.1.0/lib/three-vrm.module.js",
+  "@pixiv/three-vrm-animation": "/avatar/cdn/@pixiv/three-vrm-animation@3.1.0/lib/three-vrm-animation.module.js"
+} }
+</script>
+</head>
+<body>
+<div id="bubble"></div>
+<div id="ask"><input id="askInput" placeholder="Напиши Бине… (Esc — закрыть)"></div>
+<div id="menu">
+  <div data-a="ask">Написать</div>
+  <div data-a="pin">Сиди здесь</div>
+  <div data-a="hide">Спрятать до перезапуска</div>
+</div>
+<div id="hint"></div>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+
+const $ = (id) => document.getElementById(id);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, k) => a + (b - a) * k;
+const rnd = (a, b) => a + Math.random() * (b - a);
+// интервал между саккадами, сек: распределение из Project AIRI (MIT) — шаги по 0,4 с от 0,8 с
+const SACCADE_P = [[0.075, 0.8], [0.185, 1.2], [0.31, 1.6], [0.45, 2.0], [0.575, 2.4], [0.625, 2.8], [0.665, 3.2],
+                   [0.695, 3.6], [0.715, 4.0], [1, 4.4]];
+function saccadeInterval() {
+  const r = Math.random();
+  const row = SACCADE_P.find(p => r <= p[0]) || SACCADE_P[SACCADE_P.length - 1];
+  return row[1] + Math.random() * 0.4;
+}
+
+// ---------- сцена: мировые единицы = пиксели окна, ось y вверх ----------
+const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+renderer.setClearColor(0x000000, 0);
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.OrthographicCamera(0, innerWidth, innerHeight, 0, -5000, 5000);
+camera.position.z = 2000;
+// свет сверху-спереди-справа; рассеянного немного, чтобы под грудью, подбородком и в складках были тени
+scene.add(new THREE.AmbientLight(0xffffff, 0.45));
+const sun = new THREE.DirectionalLight(0xffffff, 2.4);
+sun.position.set(0.4, 1.4, 0.7);
+scene.add(sun);
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.right = innerWidth; camera.top = innerHeight; camera.updateProjectionMatrix();
+});
+
+// ---------- риг: VRM-модель или фигурка-заглушка ----------
+// Поза задаётся «по-человечески», риг переводит её в повороты костей:
+//   рука: fwd — поднять вперёд (0 висит, π/2 вперёд, π вверх), out — отвести в сторону (отрицательное — к телу),
+//         bend — согнуть локоть; нога: fwd — поднять вперёд, knee — согнуть колено, out — в сторону;
+//   spine — наклон вперёд, twist — поворот корпуса, lean — наклон вбок, head {pitch вниз, yaw, roll},
+//   dy — смещение вверх в метрах модели.
+const HANG = 1.35;   // угол от Т-позы до висящей руки
+// кости, которые двигают свои позы; остальные (таз, плечи, шея, кисти, стопы) свои позы держат в исходном положении
+const POSE_BONES = ['leftUpperArm', 'leftLowerArm', 'rightUpperArm', 'rightLowerArm', 'leftUpperLeg', 'leftLowerLeg',
+  'rightUpperLeg', 'rightLowerLeg', 'spine', 'chest', 'head'];
+const REST_BONES = ['hips', 'upperChest', 'neck', 'leftShoulder', 'rightShoulder', 'leftHand', 'rightHand',
+  'leftFoot', 'rightFoot', 'leftToes', 'rightToes'];
+const SWITCH_T = 0.4;  // секунды плавного перехода между готовой анимацией и своими позами
+const _q = new THREE.Quaternion();
+const P0 = () => ({
+  armL: { fwd: 0, out: 0.1, bend: 0.25 }, armR: { fwd: 0, out: 0.1, bend: 0.25 },
+  legL: { fwd: 0, knee: 0, out: 0.03 }, legR: { fwd: 0, knee: 0, out: 0.03 },
+  spine: 0, twist: 0, lean: 0, head: { pitch: 0, yaw: 0, roll: 0 }, dy: 0,
+});
+const PROPS = ['tablet', 'cup'];
+
+// двоичный STL (Компас, 3D-печать): 80 байт заголовка, число треугольников, по 50 байт на треугольник
+function parseSTL(buf) {
+  const dv = new DataView(buf);
+  const n = dv.getUint32(80, true);
+  if (84 + n * 50 > buf.byteLength) throw new Error('STL не двоичный или обрезан');
+  const pos = new Float32Array(n * 9);
+  for (let i = 0; i < n; i++) {
+    const o = 84 + i * 50 + 12;
+    for (let k = 0; k < 9; k++) pos[i * 9 + k] = dv.getFloat32(o + k * 4, true);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  return g;
+}
+
+class VRMRig {
+  constructor(vrm) {
+    this.vrm = vrm;
+    this.root = new THREE.Group();
+    this.root.add(vrm.scene);
+    this.s = vrm.meta?.metaVersion === '0' ? -1 : 1;   // у VRM 0.x оси x и z зеркальны
+    const box = new THREE.Box3().setFromObject(vrm.scene);
+    this.height = box.max.y - box.min.y;
+    const hips = vrm.humanoid.getNormalizedBoneNode('hips');
+    const p = new THREE.Vector3(); hips.getWorldPosition(p);
+    this.hip = p.y - box.min.y;
+    this.look = new THREE.Object3D();
+    scene.add(this.look);
+    if (vrm.lookAt) vrm.lookAt.target = this.look;
+    // предметы в руках: планшет — в левой, кружка — в правой
+    const M = (c) => new THREE.MeshToonMaterial({ color: c });
+    // предмет — группа: сначала простая форма, потом её заменяет модель из avatar/props (если есть)
+    const wrap = (mesh) => { const g = new THREE.Group(); g.add(mesh); return g; };
+    const cup0 = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.03, 0.075, 14), M(0xe9e4da));
+    cup0.position.y = 0.0375;                        // как у моделей: начало координат — в центре дна
+    this.props = {
+      tablet: wrap(new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.22, 0.012), M(0x23262d))),
+      cup: wrap(cup0),
+    };
+    this.twoHandCup = false;
+    const raw = (n) => (vrm.humanoid.getRawBoneNode ? vrm.humanoid.getRawBoneNode(n) : null);
+    // предмет — в ладони: между запястьем и основанием пальцев, чуть ниже и впереди (считаем в позе покоя,
+    // а не готовыми числами: у разных моделей кости повёрнуты по-разному); кружка стоит ровно, планшет — к себе
+    vrm.scene.updateMatrixWorld(true);
+    const sceneQ = vrm.scene.getWorldQuaternion(new THREE.Quaternion());
+    for (const [name, bone, finger] of [['tablet', 'leftHand', 'leftMiddleProximal'], ['cup', 'rightHand', 'rightMiddleProximal']]) {
+      const b = raw(bone), f = raw(finger) || raw(finger.replace('Middle', 'Index')), m = this.props[name];
+      m.visible = false; m.frustumCulled = false;
+      if (!b) continue;
+      const hand = b.getWorldPosition(new THREE.Vector3());
+      const tip = f ? f.getWorldPosition(new THREE.Vector3()) : hand.clone();
+      const at = vrm.scene.worldToLocal(hand.clone().lerp(tip, 0.75));
+      at.y -= name === 'cup' ? 0.045 : 0.02;          // под ладонью
+      at.z += name === 'cup' ? 0.025 : 0.05;          // чуть вперёд (модель смотрит в +Z)
+      b.add(m);
+      m.position.copy(b.worldToLocal(vrm.scene.localToWorld(at)));
+      m.quaternion.copy(b.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(sceneQ));
+      if (name === 'tablet') m.rotateX(-0.5);
+    }
+    this.mixer = null; this.clips = {}; this.clip = null; this.action = null;
+    this.hip0 = hips.position.clone();
+    // для плавных переходов: все кости, кроме глаз и челюсти (ими управляют взгляд и выражения)
+    this.allBones = Object.keys(vrm.humanoid.humanBones || {}).filter((n) => !/Eye$|^jaw$/.test(n))
+      .map((n) => this.bone(n)).filter(Boolean);
+    this.mode = null; this.snap = null;
+  }
+  // запомнить позу всех костей: следующие SWITCH_T секунд новая поза плавно вырастает из неё (без рывка)
+  snapshot() {
+    this.snap = { q: this.allBones.map((b) => b.quaternion.clone()), hip: this.bone('hips').position.clone(), t: 0 };
+  }
+  blendSnap(dt) {
+    if (!this.snap) return;
+    const sn = this.snap;
+    sn.t += dt / SWITCH_T;
+    const k = sstep(0, 1, sn.t);
+    this.allBones.forEach((b, i) => { b.quaternion.copy(_q.copy(sn.q[i]).slerp(b.quaternion, k)); });
+    const h = this.bone('hips');
+    h.position.lerpVectors(sn.hip, h.position, k);
+    if (sn.t >= 1) this.snap = null;
+  }
+  bone(n) { return this.vrm.humanoid.getNormalizedBoneNode(n); }
+  rot(n, x, y, z) { const b = this.bone(n); if (b) b.rotation.set(x * this.s, y, z * this.s); }
+  setProp(name) { for (const k of PROPS) this.props[k].visible = k === name; }
+  // модели предметов из Компаса (STL, мм, «стоит на столе», ось Y вверх) вместо простых форм
+  async loadProps() {
+    let creased = null;
+    try { ({ toCreasedNormals: creased } = await import('three/addons/utils/BufferGeometryUtils.js')); } catch (e) { /* грани */ }
+    const loader = { parse: (b) => { const g = parseSTL(b); return creased ? creased(g, 0.6) : g; } };
+    const T = (c, extra = {}) => new THREE.MeshToonMaterial({ color: c, ...extra });
+    const part = async (file, mat, y = 0) => {
+      try {
+        const r = await fetch('/avatar/props/' + file);
+        if (!r.ok) return null;
+        const geo = loader.parse(await r.arrayBuffer());
+        if (!geo.attributes.normal) geo.computeVertexNormals();
+        const m = new THREE.Mesh(geo, mat);
+        m.position.y = y; m.frustumCulled = false;
+        return m;
+      } catch (e) { console.log('[аватар] не загрузился предмет', file, e); return null; }
+    };
+    // пиала: чай — диск, поднимаем до уровня, где он касается стенок (13,5 мм от низа)
+    const bowl = await part('cup.stl', T(0xf1ece3));
+    if (bowl) {
+      const g = new THREE.Group(); g.add(bowl);
+      const tea = await part('tea.stl', T(0x5a2a0e, { emissive: 0x1a0802 }), 13.5);
+      if (tea) g.add(tea);
+      g.scale.setScalar(0.001);
+      const box = new THREE.Box3().setFromObject(g);
+      const holder = this.props.cup;
+      holder.clear(); holder.add(g);
+      g.position.y = -box.min.y;                    // ножка — на начале координат
+      this.twoHandCup = (box.max.x - box.min.x) > 0.09;   // широкая — держит двумя руками
+      this.cupSize = box.getSize(new THREE.Vector3());
+      // в обе ладони: держим не за кость руки, а ставим каждый кадр между ладонями
+      if (this.twoHandCup) { holder.removeFromParent(); this.vrm.scene.add(holder); holder.quaternion.identity(); }
+      console.log('[аватар] пиала', this.cupSize.toArray().map((v) => v.toFixed(3)), 'двумя руками:', this.twoHandCup);
+    }
+    // планшет: корпус + экран (экран лежит на верхней грани корпуса); экраном к ней, горизонтально
+    const body = await part('plate.stl', T(0xb9bdc4));         // алюминий: на тёмной одежде видно спиной
+    if (body) {
+      const g = new THREE.Group(); g.add(body);
+      const th = new THREE.Box3().setFromObject(body).max.y;
+      const scr = await part('scren.stl', T(0x0b1622, { emissive: 0x12324a }), th - 0.25);
+      if (scr) g.add(scr);
+      g.scale.setScalar(0.001);
+      g.rotation.x = Math.PI / 2;                   // экран (+Y) — к ней, корпус — наружу
+      const holder = this.props.tablet;
+      holder.clear(); holder.add(g);
+    }
+  }
+  placeCup() {                       // пиала в обеих ладонях: посередине между ними, чуть ниже ладоней
+    if (!this.twoHandCup || !this.props.cup.visible) return;
+    const raw = (n) => this.vrm.humanoid.getRawBoneNode(n);
+    const pos = (n) => { const b = raw(n); return b ? b.getWorldPosition(new THREE.Vector3()) : null; };
+    const l = pos('leftHand'), r = pos('rightHand'), lm = pos('leftMiddleProximal'), rm = pos('rightMiddleProximal');
+    if (!l || !r) return;
+    const palmL = lm ? l.clone().lerp(lm, 0.5) : l, palmR = rm ? r.clone().lerp(rm, 0.5) : r;
+    const mid = this.vrm.scene.worldToLocal(palmL.clone().add(palmR).multiplyScalar(0.5));
+    mid.y -= this.cupSize.y * 0.45;                 // ладони обхватывают её примерно посередине высоты
+    mid.z += 0.02;
+    this.props.cup.position.copy(mid);
+  }
+  // готовые анимации из avatar/anim (.vrma или .fbx из Mixamo); clips[имя] — варианты (walk.fbx, walk_2.fbx…)
+  hasClip(name) { return !!(name && this.mixer && this.clips[name] && this.clips[name].length); }
+  // с какой скоростью (м/с) «идут» ноги в клипе на месте: стопа на земле едет назад со скоростью ходьбы;
+  // ход стопы относительно таза делим на время опоры (у ходьбы ~60 % шага, у бега ~38 %)
+  measureGait(clip, run) {
+    if (clip.rootSpeed) return clip.rootSpeed;
+    if (clip.duration > 3) return 0;          // длинный клип с разным темпом (бег на дорожке) — не подгоняем
+    const m = new THREE.AnimationMixer(this.vrm.scene), a = m.clipAction(clip);
+    a.play();
+    const hips = this.bone('hips'), foot = this.bone('leftFoot'), h = new THREE.Vector3(), f = new THREE.Vector3();
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i <= 48; i++) {
+      m.setTime(clip.duration * i / 48);
+      this.vrm.scene.updateMatrixWorld(true);
+      this.vrm.scene.worldToLocal(hips.getWorldPosition(h));
+      this.vrm.scene.worldToLocal(foot.getWorldPosition(f));
+      lo = Math.min(lo, f.z - h.z); hi = Math.max(hi, f.z - h.z);
+    }
+    m.stopAllAction(); m.uncacheRoot(this.vrm.scene);
+    this.vrm.humanoid.resetNormalizedPose();
+    const v = (hi - lo) / ((run ? 0.38 : 0.6) * clip.duration);
+    return isFinite(v) && v > 0.2 && v < 8 ? v : 0;
+  }
+  gait() {          // естественная скорость текущего клипа ходьбы/бега, м/с (0 — нет такого клипа)
+    return this.action && (this.clip === 'walk' || this.clip === 'run') ? (this.action.gaitV || 0) : 0;
+  }
+  setPace(k) { if (this.action) this.action.timeScale = k; }
+  _start(name, once) {
+    let pool = this.clips[name];
+    const synced = pool.filter((a) => a.gaitV > 0);           // ходьба и бег: только те, чей шаг удалось измерить
+    if (synced.length && (name === 'walk' || name === 'run')) pool = synced;
+    const prev = this.action, next = pool.length > 1 ? pick(pool.filter((a) => a !== prev)) : pool[0];
+    if (prev && prev !== next) prev.fadeOut(0.4);
+    next.reset();
+    next.timeScale = 1;
+    next.setLoop(once ? THREE.LoopOnce : THREE.LoopRepeat, Infinity);
+    next.clampWhenFinished = !!once;
+    if (prev && prev !== next) next.fadeIn(0.4);   // со своих поз — без затухания: переход делает snapshot()
+    this.nextSwap = performance.now() + rnd(25000, 50000);
+    next.play();
+    this.action = next; this.clip = (once ? '#' : '') + name;
+    return next.getClip().duration;
+  }
+  setClip(name) {                 // зацикленный клип для состояния (ходьба, сидит, спит…); null — свои позы
+    if (this.clip && this.clip[0] === '#') return true;      // идёт разовый жест — не перебивать
+    if (!this.hasClip(name)) name = null;
+    if (name === this.clip) {
+      // долго стоит или сидит — через полминуты-минуту другой вариант того же клипа (idle → idle_2), плавно
+      if (name && name !== 'walk' && name !== 'run' && this.clips[name].length > 1 && performance.now() > this.nextSwap) {
+        this._start(name, false);
+      }
+      return !!name;
+    }
+    if (!name) { if (this.action) this.action.stop(); this.action = null; this.clip = null; return false; }
+    this._start(name, false);
+    return true;
+  }
+  once(name) { return this.hasClip(name) ? this._start(name, true) : 0; }   // разовый жест; длина в секундах
+  // физика VRM считает в метрах, а у нас мир в пикселях (модель увеличена в k раз): без поправки тяжесть и упругость
+  // в k раз слабее, и плащ с волосами «плавают как в невесомости», а коллайдеры крошечные — подгоняем под масштаб
+  syncSpring(k) {
+    const m = this.vrm && this.vrm.springBoneManager;
+    if (!m || Math.abs(k - (this._springK || 0)) < 1e-3) return;
+    this._springK = k;
+    for (const j of m.joints) {
+      const st = j.settings;
+      if (st._g === undefined) { st._g = st.gravityPower; st._s = st.stiffness; st._h = st.hitRadius; }
+      st.gravityPower = st._g * k; st.stiffness = st._s * k; st.hitRadius = st._h * k;
+    }
+    for (const c of m.colliders || []) {
+      const sh = c.shape;
+      if (sh && sh.radius !== undefined) { if (sh._r === undefined) sh._r = sh.radius; sh.radius = sh._r * k; }
+    }
+    m.reset();
+  }
+  // сидячие клипы Mixamo опускают таз до высоты стула, а мы ставим её тазом на край окна: поднять обратно
+  clipLift() { const h = this.bone('hips'); return h ? this.hip - h.position.y : 0; }
+  endOnce() { if (this.clip && this.clip[0] === '#') this.clip = 'end'; }   // следующий setClip сменит его
+  // S — своя поза целиком; W — насколько жесты и длительные позы перекрывают готовую анимацию (по частям тела).
+  // С готовой анимацией (idle.fbx, sit.fbx…) она остаётся основой, а жест (планшет, чай, наушники) ложится поверх
+  // только на свои части тела; без неё — своя поза целиком. Смена одного на другое — плавная (snapshot).
+  apply(S, face, dt, W = {}) {
+    const mode = this.clip ? 'clip' : 'pose';
+    if (mode !== this.mode) { if (this.mode) this.snapshot(); this.mode = mode; }
+    if (mode === 'clip') this.mixer.update(dt);
+    else {
+      for (const n of REST_BONES) { const b = this.bone(n); if (b) b.quaternion.identity(); }
+      this.bone('hips').position.copy(this.hip0);
+    }
+    const torso = Math.max(W.spine || 0, W.twist || 0, W.lean || 0);
+    const set = (w, n, x, y, z) => {
+      const b = this.bone(n);
+      if (!b) return;
+      w = mode === 'pose' ? 1 : (w || 0);
+      if (w <= 0.001) return;
+      if (w >= 0.999) { b.rotation.set(x * this.s, y, z * this.s); return; }
+      _q.copy(b.quaternion);
+      b.rotation.set(x * this.s, y, z * this.s);
+      b.quaternion.copy(_q.slerp(b.quaternion, w));
+    };
+    for (const [side, a, sg, w] of [['left', S.armL, -1, W.armL], ['right', S.armR, 1, W.armR]]) {
+      set(w, side + 'UpperArm', -a.fwd, 0, sg * (HANG - a.out));
+      set(w, side + 'LowerArm', 0, sg * a.bend, 0);
+    }
+    for (const [side, l, sg, w] of [['left', S.legL, 1, W.legL], ['right', S.legR, -1, W.legR]]) {
+      set(w, side + 'UpperLeg', -l.fwd, 0, sg * l.out);
+      set(w, side + 'LowerLeg', l.knee, 0, 0);
+    }
+    // дыхание: еле заметно всегда (раньше — только в позе), во сне медленнее и глубже
+    const breath = mode === 'pose' ? Math.sin(face.t * 1.7) * 0.025
+      : Math.sin(face.t * (A.mode === 'sleep' ? 1.0 : 1.6)) * (A.mode === 'sleep' ? 0.02 : 0.012);
+    set(torso, 'spine', S.spine * 0.6, S.twist * 0.5, S.lean);
+    set(torso, 'chest', S.spine * 0.4 + breath, S.twist * 0.5, 0);
+    set(W.head, 'head', S.head.pitch, S.head.yaw, S.head.roll);
+    this.blendSnap(dt);
+    const em = this.vrm.expressionManager;
+    if (em) {
+      const set = (n, v) => { if (em.getExpression(n)) em.setValue(n, v); };
+      set('blink', face.blink); set('aa', face.mouth);
+      set('happy', face.mood === 'happy' ? 0.6 : 0); set('sad', face.mood === 'sad' ? 0.5 : 0);
+      set('angry', face.mood === 'angry' ? 0.45 : 0); set('relaxed', face.mood === 'relaxed' ? 0.4 : 0);
+    }
+    this.look.position.copy(face.lookAt);
+    this.vrm.update(dt);
+    this.placeCup();
+  }
+}
+
+class DummyRig {   // пока нет bina.vrm: фигурка в её цветах (белые волосы, халат, серая водолазка)
+  constructor() {
+    const M = (c, e = 0) => new THREE.MeshToonMaterial({ color: c, emissive: e });
+    const g = new THREE.Group(); this.root = new THREE.Group(); this.root.add(g);
+    const add = (geo, mat, x, y, z, parent = g) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); parent.add(m); return m; };
+    const pivot = (x, y, parent = g) => { const o = new THREE.Group(); o.position.set(x, y, 0); parent.add(o); return o; };
+    this.legL = pivot(-0.09, 0.86); this.legR = pivot(0.09, 0.86);
+    for (const leg of [this.legL, this.legR]) {
+      add(new THREE.CapsuleGeometry(0.055, 0.36, 4, 8), M(0x15161a), 0, -0.22, 0, leg);
+      leg.knee = pivot(0, -0.42, leg);
+      add(new THREE.CapsuleGeometry(0.05, 0.34, 4, 8), M(0x15161a), 0, -0.2, 0, leg.knee);
+      add(new THREE.BoxGeometry(0.1, 0.06, 0.2), M(0x22242a), 0, -0.42, 0.04, leg.knee);
+    }
+    const up = this.upper = pivot(0, 0.86);            // всё выше пояса — чтобы наклоняться
+    add(new THREE.CylinderGeometry(0.15, 0.2, 0.62, 16), M(0xf2f2f5), 0, 0.19, 0, up);          // халат
+    add(new THREE.CylinderGeometry(0.11, 0.13, 0.5, 16), M(0x55575d), 0, 0.29, 0.03, up);       // водолазка
+    this.head = pivot(0, 0.56, up);
+    add(new THREE.SphereGeometry(0.13, 20, 16), M(0xf6e2d6), 0, 0.03, 0, this.head);
+    add(new THREE.SphereGeometry(0.142, 20, 16, 0, Math.PI * 2, 0, Math.PI * 0.62), M(0xdfe3e8), 0, 0.05, -0.01, this.head);
+    this.eyes = [];
+    for (const x of [-0.045, 0.045]) this.eyes.push(add(new THREE.SphereGeometry(0.018, 8, 8), M(0x6f8597), x, 0.03, 0.12, this.head));
+    this.mouth = add(new THREE.BoxGeometry(0.035, 0.006, 0.01), M(0x9a5a5a), 0, -0.04, 0.125, this.head);
+    add(new THREE.TorusGeometry(0.1, 0.03, 8, 20), M(0x111214), 0, 0.47, 0, up).rotation.x = Math.PI / 2;  // наушники на шее
+    add(new THREE.TorusGeometry(0.045, 0.006, 6, 16), M(0x0a0a0a, 0x0e7c86), 0.11, 0.47, 0.02, up).rotation.y = Math.PI / 2;
+    this.armL = pivot(-0.19, 0.44, up); this.armR = pivot(0.19, 0.44, up);
+    for (const arm of [this.armL, this.armR]) {
+      add(new THREE.CapsuleGeometry(0.048, 0.2, 4, 8), M(0xf2f2f5), 0, -0.14, 0, arm);
+      arm.elbow = pivot(0, -0.28, arm);
+      add(new THREE.CapsuleGeometry(0.044, 0.2, 4, 8), M(0xf2f2f5), 0, -0.13, 0, arm.elbow);
+    }
+    this.props = {
+      tablet: add(new THREE.BoxGeometry(0.16, 0.22, 0.012), M(0x23262d), 0, -0.3, 0.05, this.armL.elbow),
+      cup: add(new THREE.CylinderGeometry(0.035, 0.03, 0.075, 14), M(0xe9e4da), 0, -0.3, 0.04, this.armR.elbow),
+    };
+    this.setProp(null);
+    this.height = 1.62; this.hip = 0.86;
+  }
+  setProp(name) { for (const k of PROPS) this.props[k].visible = k === name; }
+  setClip() { return false; }
+  clipLift() { return 0; }
+  syncSpring() {}
+  gait() { return 0; }
+  setPace() {}
+  hasClip() { return false; }
+  once() { return 0; }
+  endOnce() {}
+  apply(S, face) {
+    for (const [arm, a, sg] of [[this.armL, S.armL, -1], [this.armR, S.armR, 1]]) {
+      arm.rotation.set(-a.fwd, 0, sg * (0.05 + a.out));
+      arm.elbow.rotation.x = -a.bend;
+    }
+    for (const [leg, l, sg] of [[this.legL, S.legL, -1], [this.legR, S.legR, 1]]) {
+      leg.rotation.set(-l.fwd, 0, sg * l.out);
+      leg.knee.rotation.x = l.knee;
+    }
+    this.upper.rotation.set(S.spine, S.twist, S.lean);
+    this.head.rotation.set(S.head.pitch, S.head.yaw, S.head.roll);
+    for (const e of this.eyes) e.scale.y = 1 - 0.9 * face.blink;
+    this.mouth.scale.y = 1 + face.mouth * 6;
+  }
+}
+
+// Mixamo → кости VRM (как в примере three-vrm, MIT)
+const MIXAMO = { Hips: 'hips', Spine: 'spine', Spine1: 'chest', Spine2: 'upperChest', Neck: 'neck', Head: 'head' };
+for (const [m, v] of [['Left', 'left'], ['Right', 'right']]) {
+  Object.assign(MIXAMO, { [m + 'Shoulder']: v + 'Shoulder', [m + 'Arm']: v + 'UpperArm', [m + 'ForeArm']: v + 'LowerArm',
+    [m + 'Hand']: v + 'Hand', [m + 'UpLeg']: v + 'UpperLeg', [m + 'Leg']: v + 'LowerLeg', [m + 'Foot']: v + 'Foot',
+    [m + 'ToeBase']: v + 'Toes', [m + 'HandThumb1']: v + 'ThumbMetacarpal', [m + 'HandThumb2']: v + 'ThumbProximal',
+    [m + 'HandThumb3']: v + 'ThumbDistal' });
+  for (const f of ['Index', 'Middle', 'Ring', 'Pinky'])
+    Object.assign(MIXAMO, { [m + 'Hand' + f + '1']: v + f + 'Proximal', [m + 'Hand' + f + '2']: v + f + 'Intermediate',
+      [m + 'Hand' + f + '3']: v + f + 'Distal' });
+}
+const mixName = (n) => n.replace(/^mixamorig\d*:?/, '');
+
+function mixamoClip(asset, vrm) {
+  const src = asset.animations.find((c) => c.name === 'mixamo.com') || asset.animations[0];
+  if (!src) return null;
+  let hipsNode = null;
+  asset.traverse((o) => { if (!hipsNode && mixName(o.name) === 'Hips') hipsNode = o; });
+  const v = new THREE.Vector3();
+  const vrmHips = Math.abs(vrm.humanoid.getNormalizedBoneNode('hips').getWorldPosition(v).y - vrm.scene.getWorldPosition(v).y);
+  const scale = hipsNode && hipsNode.position.y ? vrmHips / hipsNode.position.y : 0.01;
+  const v0 = vrm.meta && vrm.meta.metaVersion === '0';
+  const restInv = new THREE.Quaternion(), parentRest = new THREE.Quaternion(), q = new THREE.Quaternion();
+  const tracks = [];
+  let rootSpeed = 0;
+  for (const track of src.tracks) {
+    const [rigName, prop] = track.name.split('.');
+    const bone = MIXAMO[mixName(rigName)];
+    const node = bone && vrm.humanoid.getNormalizedBoneNode(bone);
+    const mNode = asset.getObjectByName(rigName);
+    if (!node || !mNode) continue;
+    mNode.getWorldQuaternion(restInv).invert();
+    mNode.parent.getWorldQuaternion(parentRest);
+    if (prop === 'quaternion') {
+      const vals = track.values.slice();
+      for (let i = 0; i < vals.length; i += 4) {
+        q.fromArray(vals, i).premultiply(parentRest).multiply(restInv);
+        q.toArray(vals, i);
+      }
+      tracks.push(new THREE.QuaternionKeyframeTrack(node.name + '.quaternion', track.times,
+        vals.map((x, i) => (v0 && i % 2 === 0 ? -x : x))));
+    } else if (prop === 'position' && bone === 'hips') {
+      // на месте: сдвиг вперёд/вбок убираем (её двигает сама Бина), высоту оставляем — сесть, присесть, прыгнуть
+      const vals = track.values.map((x, i) => (v0 && i % 3 !== 1 ? -x : x) * scale);
+      // сколько клип проходит сам (анимации Mixamo без галочки In Place идут вперёд): это и есть скорость шага
+      const n = vals.length;
+      if (n >= 6) rootSpeed = Math.hypot(vals[n - 3] - vals[0], vals[n - 1] - vals[2]) / src.duration;
+      for (let i = 0; i < vals.length; i += 3) { vals[i] = 0; vals[i + 2] = 0; }
+      tracks.push(new THREE.VectorKeyframeTrack(node.name + '.position', track.times, vals));
+    }
+  }
+  if (!tracks.length) return null;
+  const clip = new THREE.AnimationClip(src.name, src.duration, tracks);
+  clip.rootSpeed = rootSpeed > 0.3 && rootSpeed < 8 ? rootSpeed : 0;
+  return clip;
+}
+
+async function loadClips(r, loader) {   // готовые анимации: avatar/anim/*.vrma и *.fbx (Mixamo)
+  try {
+    const files = await (await fetch('/avatar/anim/list')).json();
+    if (!files.length) return;
+    r.mixer = new THREE.AnimationMixer(r.vrm.scene);
+    let vrmaReady = null, fbx = null;
+    for (const f of files) {
+      const name = f.replace(/\.[^.]+$/, '').replace(/_\d+$/, '').toLowerCase();
+      const url = '/avatar/anim/file/' + encodeURIComponent(f);
+      try {
+        let clip = null;
+        if (/\.vrma$/i.test(f)) {
+          if (!vrmaReady) {
+            const { VRMAnimationLoaderPlugin, createVRMAnimationClip } = await import('@pixiv/three-vrm-animation');
+            loader.register((parser) => new VRMAnimationLoaderPlugin(parser));
+            vrmaReady = createVRMAnimationClip;
+          }
+          const g = await loader.loadAsync(url);
+          const anim = g.userData.vrmAnimations && g.userData.vrmAnimations[0];
+          if (anim) clip = vrmaReady(anim, r.vrm);
+        } else {
+          if (!fbx) { const { FBXLoader } = await import('three/addons/loaders/FBXLoader.js'); fbx = new FBXLoader(); }
+          clip = mixamoClip(await fbx.loadAsync(url), r.vrm);
+        }
+        if (clip) {
+          const act = r.mixer.clipAction(clip);
+          if (name === 'walk' || name === 'run') {
+            act.gaitV = r.measureGait(clip, name === 'run');
+            console.log('[аватар] скорость шага', f, act.gaitV.toFixed(2), 'м/с');
+          }
+          (r.clips[name] = r.clips[name] || []).push(act);
+        }
+      } catch (e) { console.log('[аватар] не загрузилась анимация', f, e); }
+    }
+    console.log('[аватар] готовые анимации:', Object.entries(r.clips).map(([k, v]) => k + '×' + v.length).join(', '));
+  } catch (e) { console.log('[аватар] готовые анимации не загрузились:', e); }
+}
+
+async function loadRig(hasModel) {
+  if (hasModel) {
+    try {
+      const loader = new GLTFLoader();
+      loader.register((parser) => new VRMLoaderPlugin(parser));
+      const gltf = await loader.loadAsync('/avatar/model.vrm');
+      const vrm = gltf.userData.vrm;
+      VRMUtils.removeUnnecessaryVertices(gltf.scene);
+      if (VRMUtils.combineSkeletons) VRMUtils.combineSkeletons(gltf.scene);
+      VRMUtils.rotateVRM0(vrm);
+      vrm.scene.traverse((o) => { o.frustumCulled = false; });
+      const r = new VRMRig(vrm);
+      await loadClips(r, loader);
+      await r.loadProps();
+      return r;
+    } catch (e) {
+      console.log('[аватар] модель не загрузилась:', e);
+    }
+  }
+  $('hint').textContent = 'Нет bina.vrm — показываю заглушку';
+  return new DummyRig();
+}
+
+// ---------- состояние от Бины ----------
+let st = { mode: 'box', size: 1, windows: [], events: [], seq: 0 };
+let seq = 0;
+async function poll() {
+  try {
+    const r = await fetch('/api/avatar/state?since=' + seq);
+    const j = await r.json();
+    if (j.seq < seq) seq = 0;                  // Бину перезапустили
+    const wasActive = active();
+    st = j;
+    for (const e of j.events || []) if (e.type === 'say' && active()) { say(e.text); if (rig) sayGesture(e.text); }
+    seq = j.seq;
+    document.body.classList.toggle('box', st.mode !== 'overlay');
+    if (rig && !wasActive && active()) arrive(st.entry);     // она пришла на этот монитор
+    if (rig && wasActive && !active()) depart();
+  } catch (e) { /* Бина перезапускается */ }
+  setTimeout(poll, 250);
+}
+
+// ---------- координаты: экран Windows (физические пиксели) → окно ----------
+// у каждого монитора своё окно: ?mon=\\.\DISPLAY1; координаты — относительно своего монитора
+const MON = new URLSearchParams(location.search).get('mon') || '';
+const myMon = () => (st.monitors || []).find((m) => m.id === MON) || null;
+const overlay = () => st.mode === 'overlay' && !!myMon();
+const active = () => !overlay() || st.where === MON;          // окошко в углу — всегда она
+const others = () => (st.monitors || []).filter((m) => m.id !== MON);
+const ratio = () => { const m = myMon(); return overlay() ? (m.r - m.l) / innerWidth : 1; };
+const toLocal = (x, y) => { const m = myMon(), k = ratio(); return [(x - m.l) / k, (y - m.t) / k]; };
+function ground() { const m = myMon(); return overlay() ? (m.wb - m.t) / ratio() : innerHeight - 6; }
+function walls() {
+  const m = myMon(), k = ratio();
+  return overlay() ? [(m.wl - m.l) / k + 60, (m.wr - m.l) / k - 60] : [50, innerWidth - 50];
+}
+function wins() {
+  if (!overlay()) return [];
+  return (st.windows || []).filter((w) => w.mon === MON).map((w) => {
+    const [l, t] = toLocal(w.l, w.t), [r, b] = toLocal(w.r, w.b);
+    return { l, t, r, b, title: w.title, fg: w.fg };
+  });
+}
+function cursorLocal() {
+  const m = myMon(), c = st.cursor;
+  if (!c) return null;
+  if (!overlay()) return null;
+  if (c.x < m.l || c.x >= m.r || c.y < m.t || c.y >= m.b) return null;
+  return toLocal(c.x, c.y);
+}
+const fsHere = () => st.fullscreen && (!overlay() || st.fg_mon === MON);
+const gameElsewhere = () => st.fullscreen && st.fg_kind === 'game' && overlay() && st.fg_mon !== MON;
+
+// ---------- поведение ----------
+let rig = null;
+const A = { x: innerWidth * 0.7, y: 0, mode: 'stand', face: 0, faceTo: 0, phase: 0, t: 0, think: 2, target: null,
+  seed: 0.2, prevMode: '', stance: 'neutral', stanceT: 20, sitOn: null, sitStyle: 'swing', jump: null, climb: null, run: false, sleepAt: 0, vy: 0, pinned: false, blinkT: 2, blink: 0, yawn: 0, hidden: false, overHer: false };
+window.__bina = { A, st: () => st, play: (n) => play(n), G: () => G, pose: () => basePose(), rig: () => rig, px: () => px(),
+  sample(name, vi, u, mirror, mode = 'stand', extra = {}) {   // для отладки: поза жеста name, варианта vi, в момент u
+    const keep = { mode: A.mode, seed: A.seed, sitStyle: A.sitStyle, stance: A.stance, run: A.run, phase: A.phase, t: A.t };
+    Object.assign(A, { mode, stance: 'neutral', run: false, ...extra });
+    const S = basePose();
+    if (name) { const g = GEST[name], v = vi === 0 ? g : g.v[vi - 1], part = v.f(u); mix(S, mirror ? mirrorPart(part) : part, 1); }
+    Object.assign(A, keep);
+    return S;
+  },
+  hold(name, vi) { const S = P0(); mix(S, HOLDV[name][vi](1.3), 1); return S; },
+  check() {   // для отладки: все варианты всех жестов и поз дают конечные числа
+    const bad = [], fin = (o) => !/null|NaN|Infinity/.test(JSON.stringify(o));
+    let n = 0;
+    for (const name in GEST) for (const v of [GEST[name], ...(GEST[name].v || [])]) {
+      n++;
+      for (let u = 0; u <= 1; u += 0.05) { const S = P0(); mix(S, mirrorPart(v.f(u)), 0.9); if (!fin(S)) bad.push(name); }
+    }
+    for (const h in HOLDV) for (const f of HOLDV[h]) { n++; const S = P0(); mix(S, f(1.3), 1); if (!fin(S)) bad.push(h); }
+    return { variants: n, bad };
+  } };
+
+// рост в «логических» пикселях одинаковый на всех мониторах — на глаз она одного роста и на 4K, и на 1080p
+const px = () => { const base = overlay() ? 330 : innerHeight * 0.78; return base * (st.size || 1) / rig.height; };
+const heightPx = () => rig.height * px();
+
+function goWalk(x, then = null) {
+  const [a, b] = walls();
+  A.target = { x: clamp(x, a, b), then };
+  A.run = Math.abs(A.target.x - A.x) > 700;      // далеко — бегом
+  A.mode = 'walk';
+}
+function jumpTo(x, y, then) {
+  A.jump = { x0: A.x, y0: A.y, x1: x, y1: y, t: 0, dur: 0.55, then };
+  A.mode = 'jump';
+}
+function seatY(edge) { return edge + (rig.hip - 0.08) * px(); }   // где корень (ступни), если сидит на краю edge (экранный y)
+
+function sitOnWindow(w) {
+  if (w.t < heightPx() * 0.7) return false;      // голова не влезет над окном
+  const x = clamp(A.x, w.l + 60, w.r - 60);
+  goWalk(x, () => climbTo(w));
+  return true;
+}
+function sitDown(title) { A.mode = 'sit'; A.sitOn = title; A.sitStyle = pick(SITS); }
+function climbTo(w) {      // забраться на край окна: прыжок, повиснуть на руках, подтянуться
+  const reach = rig.height * 1.2 * px();                        // докуда достают поднятые руки
+  const hangY = Math.min(A.y, w.t + reach);
+  A.climb = { t: 0, y0: A.y, hangY, title: w.title, tUp: 0.4, tHang: 0.75, tEnd: 1.7 };
+  A.mode = 'climb';
+}
+function watchCorner() {   // видео на весь экран: в правый нижний угол, сесть на край экрана и смотреть
+  const x = overlay() ? innerWidth - heightPx() * 0.3 : walls()[1];
+  const edge = overlay() ? innerHeight : ground();
+  jumpTo(x, seatY(edge), () => { A.mode = 'watch'; A.sitOn = null; A.sitStyle = pick(SITS); });
+}
+
+// ---------- переход между мониторами ----------
+function sideTo(m) {      // через какой край уйти к монитору m и с какого края она там появится
+  const c = myMon();
+  if (m.l >= c.r - 2) return ['right', 'left'];
+  if (m.r <= c.l + 2) return ['left', 'right'];
+  return ['drop', 'drop'];
+}
+function leaveTo(m) {
+  if (!overlay() || !m || A.mode === 'away') return;
+  const [out, inn] = sideTo(m);
+  const post = () => {
+    A.mode = 'away';
+    fetch('/api/avatar/move', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ to: m.id, side: inn }) });
+  };
+  const exitX = out === 'right' ? innerWidth + heightPx() * 0.4 : out === 'left' ? -heightPx() * 0.4 : A.x;
+  const go = () => {
+    if (out === 'drop') { post(); return; }
+    A.target = { x: exitX, then: post }; A.mode = 'walk'; A.run = false;   // за край экрана, без ограничения стенами
+  };
+  if (['sit', 'watch', 'sleep'].includes(A.mode)) { A.sitOn = null; jumpTo(A.x, ground(), go); } else go();
+}
+function arrive(entry) {  // пришла на этот монитор: выходит из-за края или падает сверху
+  rig.root.visible = true;
+  A.sitOn = null; A.jump = null; A.think = rnd(6, 12);
+  const [a, b] = walls();
+  if (entry && entry.side === 'left') { A.x = -heightPx() * 0.4; A.y = ground(); goWalk(a + rnd(60, 260)); }
+  else if (entry && entry.side === 'right') { A.x = innerWidth + heightPx() * 0.4; A.y = ground(); goWalk(b - rnd(60, 260)); }
+  else {
+    if (entry && entry.x != null) { const [x, y] = toLocal(entry.x, entry.y); A.x = clamp(x, a, b); A.y = Math.min(y, ground()); }
+    else { A.x = (a + b) / 2; A.y = -20; }
+    A.mode = 'fall'; A.vy = 0;
+  }
+}
+function depart() { A.mode = 'away'; rig.root.visible = false; $('bubble').style.display = 'none'; }
+function getDown() {   // спуститься на панель задач
+  A.sitOn = null;
+  jumpTo(A.x, ground(), () => { A.mode = 'stand'; });
+}
+
+// ---------- позы тела и жесты ----------
+const sstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const bump = (u, a, b, c, d) => sstep(a, b, u) * (1 - sstep(c, d, u));   // 0 → 1 (от b до c) → 0
+const BUSY = ['jump', 'drag', 'fall', 'climb', 'away'];
+const SEATED = ['sit', 'watch', 'sleep'];
+
+// походки и прочие варианты базовых поз выбираются по A.seed — случайному числу, которое меняется при смене действия
+const WALKS = [   // [вес, размах ног, размах рук, сгиб локтя, скорость, руки]
+  { w: 0.45, leg: 0.5, arm: 0.38, bend: 0.25, sp: 1 },                       // обычная
+  { w: 0.2, leg: 0.4, arm: 0.2, bend: 0.12, sp: 0.75 },                      // вразвалочку
+  { w: 0.15, leg: 0.62, arm: 0.55, bend: 0.5, sp: 1.3 },                     // бодрая
+  { w: 0.1, leg: 0.45, arm: 0, bend: 0.95, sp: 0.9, fixed: { fwd: -0.12, out: 0.05 } },   // руки в карманах халата
+  { w: 0.1, leg: 0.45, arm: 0, bend: 0.5, sp: 0.85, fixed: { fwd: -0.5, out: -0.1 } },    // руки за спиной
+];
+const RUNS = [{ leg: 0.8, arm: 0.8, bend: 1.5, lean: 0.22, sp: 1 }, { leg: 0.65, arm: 0.5, bend: 1.3, lean: 0.1, sp: 0.75 }];
+const byWeight = (list, r) => { for (const x of list) { r -= x.w; if (r <= 0) return x; } return list[0]; };
+const walkStyle = () => (A.run ? RUNS[A.seed < 0.6 ? 0 : 1] : byWeight(WALKS, A.seed));
+const STANCES = ['neutral', 'neutral', 'weight', 'behind', 'pocket', 'hip'];
+const SITS = ['swing', 'swing', 'hands', 'cheek', 'cross', 'knee'];
+
+function basePose() {     // поза по тому, что она сейчас делает
+  const S = P0(), t = A.t;
+  const sw = Math.sin(A.phase), cw = Math.cos(A.phase);
+  // колено сгибается, когда нога идёт вперёд (перенос), и почти прямое, когда нога сзади и опорная
+  const kneeL = Math.max(0, cw), kneeR = Math.max(0, -cw);
+  if (A.mode === 'walk' && A.run) {
+    const r = walkStyle();
+    S.legL.fwd = sw * r.leg; S.legR.fwd = -sw * r.leg;
+    S.legL.knee = 0.25 + kneeL * 1.25; S.legR.knee = 0.25 + kneeR * 1.25;
+    S.armL = { fwd: -sw * r.arm, out: 0.12, bend: r.bend }; S.armR = { fwd: sw * r.arm, out: 0.12, bend: r.bend };
+    S.spine = r.lean; S.dy = Math.abs(Math.cos(A.phase)) * 0.05;
+  } else if (A.mode === 'walk') {
+    const wk = walkStyle();
+    S.legL.fwd = sw * wk.leg; S.legR.fwd = -sw * wk.leg;
+    S.legL.knee = 0.05 + kneeL * 0.6; S.legR.knee = 0.05 + kneeR * 0.6;
+    if (wk.fixed) { S.armL = { ...wk.fixed, bend: wk.bend }; S.armR = { ...wk.fixed, bend: wk.bend }; }
+    else { S.armL = { fwd: -sw * wk.arm, out: 0.1, bend: wk.bend }; S.armR = { fwd: sw * wk.arm, out: 0.1, bend: wk.bend }; }
+    S.twist = sw * 0.06; S.dy = Math.abs(Math.cos(A.phase)) * 0.015;
+  } else if (SEATED.includes(A.mode)) {
+    const style = A.sitStyle || 'swing';
+    const sway = Math.sin(t * (style === 'swing' ? 2.2 : 1.1)) * (style === 'swing' ? 0.32 : 0.07);
+    S.legL = { fwd: 1.45, knee: 1.45 + sway, out: 0.05 }; S.legR = { fwd: 1.45, knee: 1.45 - sway, out: 0.05 };
+    if (style === 'hands') {            // откинулась, опираясь на руки
+      S.armL = { fwd: -0.45, out: 0.3, bend: 0.08 }; S.armR = { fwd: -0.45, out: 0.3, bend: 0.08 };
+      S.spine = -0.14; S.head.pitch = -0.08;
+    } else if (style === 'cheek') {     // подпёрла щёку, локоть на колене
+      S.armR = { fwd: 0.95, out: 0, bend: 2.3 }; S.armL = { fwd: 0.5, out: 0, bend: 0.5 };
+      S.spine = 0.3; S.head.roll = -0.2; S.head.pitch = -0.15;
+    } else if (style === 'cross') {     // нога на ногу, руки на колене
+      S.legR = { fwd: 1.6, knee: 1.2 + sway, out: -0.28 }; S.legL = { fwd: 1.45, knee: 1.45, out: 0.05 };
+      S.armL = { fwd: 0.75, out: -0.2, bend: 0.7 }; S.armR = { fwd: 0.75, out: -0.1, bend: 0.7 };
+    } else if (style === 'knee') {      // обняла колено
+      S.legL = { fwd: 1.95, knee: 2.25, out: 0.05 };
+      S.armL = { fwd: 1.05, out: -0.1, bend: 1.0 }; S.armR = { fwd: 1.05, out: -0.25, bend: 1.0 };
+      S.spine = 0.2; S.head.roll = 0.1;
+    } else { S.armL = { fwd: 0.35, out: 0.05, bend: 0.5 }; S.armR = { fwd: 0.35, out: 0.05, bend: 0.5 }; }
+    if (A.mode === 'sleep') {
+      if (A.seed < 0.4) { S.spine = 0.3; S.head.pitch = 0.5; S.head.roll = 0.2; }                 // клюёт носом
+      else if (A.seed < 0.7) { S.spine = 0.1; S.head.pitch = 0.15; S.head.roll = -0.45; }          // голова на плече
+      else { S.armL = { fwd: -0.45, out: 0.3, bend: 0.08 }; S.armR = { fwd: -0.45, out: 0.3, bend: 0.08 };
+        S.spine = -0.16; S.head.pitch = -0.3; }                                                    // откинулась назад
+    }
+  } else if (A.mode === 'drag') {
+    const f = Math.sin(t * 5) * 0.4, slow = Math.sin(t * 1.5) * 0.12;
+    if (A.seed < 0.4) {            // болтает ногами
+      S.armL = { fwd: 0.2, out: 0.75, bend: 0.4 }; S.armR = { fwd: 0.2, out: 0.75, bend: 0.4 };
+      S.legL = { fwd: f * 0.5, knee: 0.4 + f, out: 0.08 }; S.legR = { fwd: -f * 0.5, knee: 0.4 - f, out: 0.08 };
+    } else if (A.seed < 0.7) {     // обмякла, как котёнок за шкирку
+      S.armL = { fwd: 0.25, out: 0.1, bend: 0.3 }; S.armR = { fwd: 0.25, out: 0.1, bend: 0.3 };
+      S.legL = { fwd: 0.35 + slow, knee: 0.7, out: 0.05 }; S.legR = { fwd: 0.35 - slow, knee: 0.7, out: 0.05 };
+      S.head.pitch = 0.2;
+    } else {                       // возмущённо машет руками
+      S.armL = { fwd: 1.2 + f, out: 0.5, bend: 0.8 }; S.armR = { fwd: 1.2 - f, out: 0.5, bend: 0.8 };
+      S.legL = { fwd: 0.2, knee: 0.5 + f * 0.5, out: 0.1 }; S.legR = { fwd: 0.2, knee: 0.5 - f * 0.5, out: 0.1 };
+    }
+  } else if (A.mode === 'fall') {
+    if (A.seed < 0.5) { S.armL = { fwd: 0.3, out: 1.0, bend: 0.3 }; S.armR = { fwd: 0.3, out: 1.0, bend: 0.3 };
+      S.legL = { fwd: 0.3, knee: 0.5, out: 0.1 }; S.legR = { fwd: 0.1, knee: 0.3, out: 0.1 }; }
+    else { S.armL = { fwd: 2.7, out: 0.3, bend: 0.2 }; S.armR = { fwd: 2.7, out: 0.3, bend: 0.2 };       // руки вверх, придерживает халат
+      S.legL = { fwd: 0.6, knee: 1.0, out: 0.05 }; S.legR = { fwd: 0.6, knee: 1.0, out: 0.05 }; }
+  } else if (A.mode === 'jump' && A.jump) {
+    const k = A.jump.t / A.jump.dur;
+    const crouch = 1 - sstep(0, 0.22, k) + sstep(0.86, 1, k);     // присед перед толчком и при приземлении
+    const air = bump(k, 0.15, 0.4, 0.7, 0.9);
+    const star = A.seed > 0.6;      // вариант: «звёздочкой» вместо поджатых ног
+    for (const l of [S.legL, S.legR]) { l.fwd = crouch * 0.7 + air * (star ? 0.1 : 0.55); l.knee = crouch * 1.4 + air * (star ? 0.15 : 0.9);
+      l.out = 0.03 + (star ? air * 0.4 : 0); }
+    for (const a of [S.armL, S.armR]) { a.fwd = -crouch * 0.5 + air * (star ? 0.3 : 0.9); a.out = 0.15 + air * (star ? 1.5 : 0.4); a.bend = 0.4; }
+    S.spine = crouch * 0.3;
+  } else if (A.mode === 'climb' && A.climb) {
+    const c = A.climb, pull = sstep(c.tHang, c.tEnd, c.t);
+    const up = Math.PI * (1 - pull * 0.9);                        // руки вверх → опускаются, подтягивая
+    for (const a of [S.armL, S.armR]) { a.fwd = up; a.out = 0.12; a.bend = Math.sin(pull * Math.PI) * 1.5 + 0.1; }
+    const sway = Math.sin(t * 6) * 0.2 * (1 - pull);
+    S.legL = { fwd: 0.15 + sway + pull * 1.3, knee: 0.4 + pull * 1.05, out: 0.04 };
+    S.legR = { fwd: 0.15 - sway + pull * 1.3, knee: 0.4 + pull * 1.05, out: 0.04 };
+    S.head.pitch = -0.3 * (1 - pull);
+  } else {                                                        // стоит: дышит, чуть переносит вес
+    S.lean = Math.sin(t * 0.35) * 0.025; S.armL.fwd = Math.sin(t * 0.9) * 0.03; S.armR.fwd = -Math.sin(t * 0.9) * 0.03;
+    const stn = A.stance;
+    if (stn === 'weight') { S.lean += 0.05; S.legR = { fwd: 0.1, knee: 0.22, out: 0.07 }; }                     // вес на одной ноге
+    else if (stn === 'behind') { S.armL = { fwd: -0.5, out: -0.1, bend: 0.5 }; S.armR = { fwd: -0.5, out: -0.1, bend: 0.5 }; S.spine = -0.04; }
+    else if (stn === 'pocket') { S.armL = { fwd: -0.12, out: 0.05, bend: 0.95 }; S.armR = { fwd: -0.12, out: 0.05, bend: 0.95 }; }
+    else if (stn === 'hip') { S.armR = { fwd: -0.15, out: 0.55, bend: 1.5 }; S.lean -= 0.04; }                  // рука в бок
+  }
+  return S;
+}
+
+// Жесты: функция от u (0…1) возвращает части позы, которые она заменяет; dur — секунды;
+// prop — предмет в руке; where: 'stand' | 'sit' | 'any'
+const both = (a) => ({ armL: { ...a }, armR: { ...a } });
+const GEST = {
+  // — в покое —
+  stretch: { dur: 3.4, where: 'any', f: (u) => ({ ...both({ fwd: 2.95, out: 0.3 + 0.1 * Math.sin(u * 9), bend: 0.15 }),
+    spine: -0.14, head: { pitch: -0.25, yaw: 0, roll: 0 }, dy: 0.02 }) },
+  shoulders: { dur: 2.8, where: 'any', f: (u) => ({ ...both({ fwd: 0.15, out: 1.05, bend: 2.3 }), twist: Math.sin(u * Math.PI * 4) * 0.3 }) },
+  shift: { dur: 3.2, where: 'stand', f: (u) => ({ lean: Math.sin(u * Math.PI * 2) * 0.07,
+    legL: { fwd: 0, knee: Math.max(0, Math.sin(u * Math.PI * 2)) * 0.25, out: 0.05 },
+    legR: { fwd: 0, knee: Math.max(0, -Math.sin(u * Math.PI * 2)) * 0.25, out: 0.05 } }) },
+  lookAround: { dur: 3.8, where: 'any', f: (u) => ({ head: { pitch: 0, yaw: Math.sin(u * Math.PI * 2) * 0.65, roll: 0 },
+    twist: Math.sin(u * Math.PI * 2) * 0.18 }) },
+  headphones: { dur: 2.8, where: 'any', f: (u) => ({ ...both({ fwd: 0.55, out: 0.55, bend: 2.35 + Math.sin(u * 14) * 0.06 }),
+    head: { pitch: 0.12, yaw: 0, roll: Math.sin(u * 8) * 0.05 } }) },
+  headphonesOn: { dur: 2.4, where: 'any', f: (u) => ({ ...both({ fwd: 0.75, out: 0.75, bend: 2.5 }),
+    head: { pitch: 0.1 * bump(u, 0, 0.3, 0.6, 0.9), yaw: 0, roll: 0 } }) },
+  // планшет и пиала — на уровне груди (предплечья почти горизонтально), к лицу пиала поднимается только на глоток
+  tablet: { dur: 7, where: 'any', prop: 'tablet', f: (u) => ({ armL: { fwd: 0.3, out: -0.05, bend: 1.35 },
+    armR: { fwd: 0.32, out: -0.12, bend: 1.4 + Math.max(0, Math.sin(u * 22)) * 0.15 },
+    head: { pitch: 0.42, yaw: 0.06, roll: 0 }, spine: 0.06 }) },
+  tea: { dur: 6, where: 'any', prop: 'cup', f: (u) => { const sip = bump(u, 0.3, 0.42, 0.55, 0.68) + bump(u, 0.7, 0.78, 0.84, 0.92);
+    if (rig && rig.twoHandCup) {     // пиала — обеими руками перед собой, к губам на глотке
+      const a = { fwd: 0.35 + sip * 0.5, out: -0.32, bend: 1.35 + sip * 0.55 };
+      return { armR: a, armL: { ...a }, head: { pitch: 0.1 - 0.22 * sip, yaw: 0, roll: 0 } };
+    }
+    return { armR: { fwd: 0.5 + sip * 0.3, out: 0, bend: 1.5 + sip * 0.85 }, head: { pitch: -0.14 * sip, yaw: 0, roll: 0 } }; } },
+  peek: { dur: 3.4, where: 'sit', f: (u) => ({ spine: 0.5, head: { pitch: 0.4, yaw: Math.sin(u * Math.PI * 2) * 0.25, roll: 0 },
+    ...both({ fwd: 0.6, out: 0.1, bend: 0.25 }) }) },
+  // — разговор —
+  talkA: { dur: 1.9, where: 'any', f: (u) => ({ armR: { fwd: 0.5 + Math.sin(u * 12) * 0.06, out: 0.2, bend: 1.35 + Math.sin(u * 12) * 0.15 } }) },
+  talkB: { dur: 2.2, where: 'any', f: (u) => ({ ...both({ fwd: 0.45, out: 0.35 + Math.sin(u * 9) * 0.08, bend: 1.25 }) }) },
+  talkC: { dur: 1.7, where: 'any', f: (u) => ({ armL: { fwd: 0.6, out: 0.05, bend: 1.6 - Math.abs(Math.sin(u * 9)) * 0.35 } }) },
+  nod: { dur: 1.2, where: 'any', f: (u) => ({ head: { pitch: Math.abs(Math.sin(u * Math.PI * 2)) * 0.28, yaw: 0, roll: 0 } }) },
+  shake: { dur: 1.4, where: 'any', f: (u) => ({ head: { pitch: 0, yaw: Math.sin(u * Math.PI * 4) * 0.38, roll: 0 } }) },
+  shrug: { dur: 1.6, where: 'any', f: () => ({ ...both({ fwd: 0.3, out: 0.45, bend: 1.5 }), head: { pitch: 0, yaw: 0, roll: 0.14 }, dy: 0.012 }) },
+  wave: { dur: 2.4, where: 'any', f: (u) => ({ armR: { fwd: 0.15, out: 2.2, bend: 0.75 + Math.sin(u * Math.PI * 7) * 0.4 },
+    head: { pitch: 0, yaw: 0, roll: -0.08 } }) },
+  // — события —
+  knock: { dur: 2.2, where: 'stand', f: (u) => { const hit = Math.pow(Math.abs(Math.sin(u * Math.PI * 3)), 6);
+    return { armR: { fwd: 1.5, out: 0.05, bend: 1.0 - hit * 0.75 }, spine: 0.12 }; } },
+  wrist: { dur: 2.6, where: 'any', f: (u) => ({ armL: { fwd: 0.6, out: -0.15, bend: 1.55 },
+    armR: { fwd: 0.5, out: -0.1, bend: 1.45 - Math.abs(Math.sin(u * 10)) * 0.2 }, head: { pitch: 0.36, yaw: 0, roll: 0 } }) },
+  hop: { dur: 1.1, where: 'stand', f: (u) => { const h = Math.abs(Math.sin(u * Math.PI * 2));
+    return { dy: h * 0.11, ...both({ fwd: 0.3, out: 0.5 + h * 0.5, bend: 0.6 }),
+      legL: { fwd: h * 0.25, knee: h * 0.5, out: 0.04 }, legR: { fwd: h * 0.25, knee: h * 0.5, out: 0.04 } }; } },
+  clap: { dur: 1.8, where: 'any', f: (u) => ({ ...both({ fwd: 1.0, out: -0.12 + Math.abs(Math.sin(u * 22)) * 0.2, bend: 1.3 }) }) },
+};
+// длительные состояния: вес плавно растёт и спадает
+const HOLD = {
+  think: () => ({ armR: { fwd: 0.6, out: -0.05, bend: 2.4 }, armL: { fwd: 0.4, out: -0.2, bend: 1.55 },
+    head: { pitch: 0.06, yaw: 0, roll: 0.13 } }),
+  crossed: () => ({ armL: { fwd: 0.6, out: -0.3, bend: 2.0 }, armR: { fwd: 0.55, out: -0.3, bend: 2.05 },
+    head: { pitch: -0.08, yaw: 0, roll: 0 } }),
+  music: (t) => ({ head: { pitch: 0.09 + Math.sin(t * 9.4) * 0.09, yaw: 0, roll: Math.sin(t * 4.7) * 0.05 },
+    dy: Math.abs(Math.sin(t * 4.7)) * 0.008 }),
+  lean: () => ({ spine: 0.4, head: { pitch: 0.3, yaw: 0, roll: 0 }, ...both({ fwd: 0.55, out: 0.05, bend: 0.3 }) }),
+};
+
+// ---------- варианты: у каждого жеста несколько исполнений, выбирается случайно и без повтора подряд ----------
+const S2 = (u, n = 1) => Math.sin(u * Math.PI * 2 * n);
+const H = (pitch = 0, yaw = 0, roll = 0) => ({ pitch, yaw, roll });
+const VAR = {
+  stretch: [
+    { dur: 3.6, f: (u) => ({ armR: { fwd: 2.9, out: 0.2, bend: 0.3 }, armL: { fwd: 2.3, out: -0.3, bend: 2.0 }, lean: 0.13, head: H(-0.1, 0, 0.1) }) },
+    { dur: 3.0, f: () => ({ ...both({ fwd: -0.55, out: 0.15, bend: 0.3 }), spine: -0.22, head: H(-0.18), dy: 0.015 }) },
+  ],
+  shoulders: [
+    { dur: 3.2, f: (u) => ({ head: H(Math.cos(u * Math.PI * 2) * 0.22, 0, S2(u) * 0.3) }) },
+    { dur: 2.6, f: (u) => ({ armR: { fwd: (1 - Math.cos(u * Math.PI * 2)) * 1.45, out: 0.2, bend: 0.2 }, twist: -0.1 }) },
+  ],
+  shift: [
+    { dur: 2.8, f: (u) => ({ dy: Math.max(0, S2(u, 2)) * 0.025, spine: S2(u, 2) * 0.04 }) },
+    { dur: 2.4, f: (u) => ({ legR: { fwd: 0.18, knee: 0.1 + Math.abs(S2(u, 3)) * 0.22, out: 0.06 }, lean: -0.04 }) },
+  ],
+  lookAround: [
+    { dur: 3.2, f: (u) => ({ head: H(-S2(u) * 0.32, S2(u, 0.5) * 0.2, 0) }) },
+    { dur: 3.0, f: (u) => ({ head: H(0, bump(u, 0, 0.3, 0.7, 1) * 0.95, 0), twist: bump(u, 0, 0.3, 0.7, 1) * 0.38 }) },
+  ],
+  headphones: [
+    { dur: 3.0, f: (u) => ({ armR: { fwd: 0.7, out: 0.7, bend: 2.45 }, head: H(0.05, 0, -0.16) }) },
+    { dur: 2.2, f: (u) => ({ armL: { fwd: 0.6, out: 0.55, bend: 2.3 + Math.abs(S2(u, 5)) * 0.12 }, head: H(0.08, 0.1, 0) }) },
+  ],
+  headphonesOn: [
+    { dur: 2.8, f: (u) => ({ armR: { fwd: 0.75 * bump(u, 0, 0.2, 0.5, 0.7), out: 0.75, bend: 2.5 },
+      armL: { fwd: 0.75 * bump(u, 0.3, 0.5, 0.8, 1), out: 0.75, bend: 2.5 } }) },
+  ],
+  tablet: [
+    { dur: 6.5, f: (u) => ({ ...both({ fwd: 0.35, out: -0.08, bend: 1.4 }), head: H(0.42, S2(u, 3) * 0.08, 0), spine: 0.08 }) },
+    { dur: 7.5, f: (u) => ({ armL: { fwd: 0.3, out: -0.05, bend: 1.35 }, armR: { fwd: 0.65, out: -0.05, bend: 2.4 },
+      head: H(0.3 - bump(u, 0.6, 0.7, 0.85, 0.95) * 0.2, 0, 0.1) }) },
+  ],
+  tea: [
+    { dur: 5.5, f: (u) => { const sip = bump(u, 0.4, 0.52, 0.66, 0.8);
+      return { ...both({ fwd: 0.35 + sip * 0.5, out: -0.12, bend: 1.35 + sip * 0.55 }), head: H(-0.12 * sip) }; } },
+    { dur: 6.5, f: (u) => { const blow = bump(u, 0.15, 0.22, 0.45, 0.5), sip = bump(u, 0.55, 0.65, 0.78, 0.9);
+      return { ...both({ fwd: 0.35 + blow * 0.2 + sip * 0.5, out: -0.3, bend: 1.4 + blow * 0.3 + sip * 0.5 }), spine: blow * 0.1,
+        head: H(blow * (0.16 + S2(u, 9) * 0.03) - sip * 0.14) }; } },
+  ],
+  peek: [
+    { dur: 3.6, f: () => ({ spine: 0.35, lean: 0.22, head: H(0.35, 0.4, 0), armL: { fwd: -0.3, out: 0.35, bend: 0.1 } }) },
+    { dur: 3.0, f: () => ({ spine: 0.68, head: H(0.45), ...both({ fwd: -0.2, out: 0.3, bend: 0.1 }) }) },
+  ],
+  talkA: [
+    { dur: 2.0, f: (u) => ({ armR: { fwd: 0.7, out: 0.3, bend: 0.9 + S2(u, 2) * 0.1 }, head: H(0, 0, -0.05) }) },             // ладонь вверх
+    { dur: 1.8, f: () => ({ armR: { fwd: 0.5, out: -0.3, bend: 2.1 }, head: H(0.05) }) },                                       // рука к груди
+  ],
+  talkB: [
+    { dur: 2.4, f: (u) => ({ armL: { fwd: 0.8, out: -0.05, bend: 1.7 }, armR: { fwd: 0.75, out: -0.2, bend: 1.6 - Math.abs(S2(u, 3)) * 0.2 },
+      head: H(0.15) }) },                                                                                                       // загибает пальцы
+    { dur: 2.0, f: (u) => ({ ...both({ fwd: 0.55, out: 0.1 + bump(u, 0.2, 0.5, 0.6, 0.9) * 0.5, bend: 1.2 }) }) },              // разводит руками
+  ],
+  talkC: [
+    { dur: 1.6, f: (u) => ({ armR: { fwd: 1.0, out: 0.15, bend: 0.5 + Math.abs(S2(u, 2)) * 0.3 } }) },                          // показывает вперёд
+    { dur: 2.0, f: (u) => ({ armL: { fwd: 0.4, out: 0.25, bend: 1.4 }, lean: S2(u) * 0.04, head: H(0, S2(u) * 0.12, 0.06) }) },
+  ],
+  nod: [
+    { dur: 0.9, f: (u) => ({ head: H(Math.abs(S2(u, 1.5)) * 0.16) }) },
+    { dur: 1.5, f: (u) => ({ head: H(bump(u, 0, 0.4, 0.5, 1) * 0.34), spine: bump(u, 0, 0.4, 0.5, 1) * 0.05 }) },
+  ],
+  shake: [
+    { dur: 1.8, f: (u) => ({ head: H(0.05, S2(u) * 0.3, 0) }) },
+    { dur: 1.6, f: (u) => ({ head: H(0, S2(u, 2) * 0.25, 0), armR: { fwd: 0.7, out: 0.15 + S2(u, 3) * 0.15, bend: 1.7 } }) },   // «нет-нет» рукой
+  ],
+  shrug: [
+    { dur: 1.5, f: () => ({ armR: { fwd: 0.35, out: 0.5, bend: 1.5 }, head: H(0, 0, -0.18), lean: 0.03 }) },
+    { dur: 1.9, f: () => ({ ...both({ fwd: 0.55, out: 0.7, bend: 1.1 }), head: H(-0.06, 0, 0.1), dy: 0.015 }) },
+  ],
+  wave: [
+    { dur: 2.0, f: (u) => ({ armR: { fwd: 0.75, out: 0.3, bend: 1.9 + S2(u, 4) * 0.25 }, head: H(0, 0, -0.1) }) },              // у груди, скромно
+    { dur: 2.2, f: (u) => ({ ...both({ fwd: 0.2, out: 2.1, bend: 0.7 + S2(u, 3.5) * 0.35 }), dy: Math.abs(S2(u, 2)) * 0.02 }) }, // двумя руками
+  ],
+  knock: [
+    { dur: 1.8, f: (u) => ({ armR: { fwd: 1.45, out: 0.1, bend: 0.7 - Math.pow(Math.abs(S2(u, 2.5)), 4) * 0.4 }, spine: 0.08, head: H(0, 0, 0.1) }) },
+    { dur: 2.6, f: () => ({ ...both({ fwd: 1.3, out: 0.2, bend: 1.6 }), spine: 0.26, head: H(-0.1) }) },                        // прильнула к стеклу
+  ],
+  wrist: [
+    { dur: 2.8, f: (u) => ({ armL: { fwd: 0.6, out: -0.15, bend: 1.55 * (1 - sstep(0.5, 0.65, u)) + 0.2 },
+      armR: { fwd: 0.4, out: sstep(0.5, 0.7, u) * 1.3, bend: 0.3 }, head: H(0.3 * (1 - sstep(0.5, 0.65, u)), sstep(0.5, 0.7, u) * -0.5, 0) }) }, // на часы, потом «на выход»
+    { dur: 2.4, f: (u) => ({ armL: { fwd: 0.6, out: -0.15, bend: 1.55 }, armR: { fwd: 0.5, out: -0.1, bend: 1.45 - Math.pow(Math.abs(S2(u, 2)), 4) * 0.25 },
+      head: H(0.25, 0, 0.08) }) },
+  ],
+  hop: [
+    { dur: 1.0, f: (u) => { const h = Math.sin(u * Math.PI); return { dy: h * 0.17, ...both({ fwd: 2.6 * h, out: 0.3, bend: 0.3 }),
+      legL: { fwd: h * 0.4, knee: h * 0.9, out: 0.05 }, legR: { fwd: h * 0.4, knee: h * 0.9, out: 0.05 } }; } },
+    { dur: 1.3, f: (u) => ({ armR: { fwd: 2.4, out: 0.2, bend: 1.3 - bump(u, 0.2, 0.4, 0.6, 0.8) * 1.0 }, dy: bump(u, 0.2, 0.4, 0.6, 0.8) * 0.03, head: H(-0.1) }) },
+  ],
+  clap: [
+    { dur: 1.4, f: (u) => ({ ...both({ fwd: 0.6, out: -0.1 + Math.abs(S2(u, 5)) * 0.12, bend: 1.7 }), head: H(0.05) }) },
+    { dur: 2.0, f: (u) => ({ ...both({ fwd: 0.9, out: -0.15 + (u < 0.4 ? Math.abs(S2(u, 5)) * 0.2 : 0), bend: 1.4 }), head: H(0, 0, sstep(0.4, 0.6, u) * 0.16) }) },
+  ],
+};
+for (const k in VAR) GEST[k].v = VAR[k];
+
+const HOLDV = {     // длительные позы: тоже по нескольку
+  think: [
+    HOLD.think,
+    () => ({ armL: { fwd: 0.55, out: -0.3, bend: 1.9 }, armR: { fwd: 0.75, out: -0.05, bend: 2.45 }, head: H(0.1, 0.1, 0) }),
+    (t) => ({ armR: { fwd: 0.9, out: 0.2, bend: 2.5 + Math.abs(Math.sin(t * 5)) * 0.06 }, head: H(-0.2, 0.15, 0.05) }),
+  ],
+  crossed: [
+    HOLD.crossed,
+    () => ({ ...both({ fwd: -0.15, out: 0.55, bend: 1.5 }), head: H(-0.1, 0.35, 0) }),                              // руки в боки, смотрит в сторону
+    (t) => ({ armL: { fwd: 0.6, out: -0.3, bend: 2.0 }, armR: { fwd: 0.55, out: -0.3, bend: 2.05 }, head: H(0, 0.3, 0),
+      legR: { fwd: 0.12, knee: 0.1 + Math.pow(Math.abs(Math.sin(t * 4)), 6) * 0.2, out: 0.06 } }),                 // притопывает
+  ],
+  music: [
+    HOLD.music,
+    (t) => ({ lean: Math.sin(t * 2.35) * 0.06, head: H(0.05, 0, Math.sin(t * 2.35) * 0.12) }),
+    (t) => ({ head: H(0.06 + Math.sin(t * 9.4) * 0.05), armR: { fwd: 0.45, out: 0.05, bend: 1.3 + Math.abs(Math.sin(t * 9.4)) * 0.15 },
+      legL: { fwd: 0.1, knee: 0.08 + Math.pow(Math.abs(Math.sin(t * 4.7)), 4) * 0.2, out: 0.05 } }),
+  ],
+  lean: [
+    HOLD.lean,
+    () => ({ spine: 0.3, head: H(0.25, 0, 0.1), armR: { fwd: 0.95, out: 0, bend: 2.3 }, armL: { fwd: 0.55, out: 0.05, bend: 0.3 } }),
+    () => ({ spine: 0.36, head: H(0.2), ...both({ fwd: 1.0, out: -0.05, bend: 2.3 }) }),                             // подбородок на ладонях
+  ],
+};
+function mirrorPart(p) {     // то же, но другой рукой и в другую сторону
+  const o = { ...p };
+  [o.armL, o.armR] = [p.armR, p.armL]; [o.legL, o.legR] = [p.legR, p.legL];
+  for (const k of ['armL', 'armR', 'legL', 'legR']) if (o[k] === undefined) delete o[k];
+  if (p.twist !== undefined) o.twist = -p.twist;
+  if (p.lean !== undefined) o.lean = -p.lean;
+  if (p.head) o.head = { ...p.head, yaw: -(p.head.yaw || 0), roll: -(p.head.roll || 0) };
+  return o;
+}
+const HV = { idx: { think: 0, crossed: 0, music: 0, lean: 0 }, mir: {} };
+function holdPose(name, w) {
+  if (w < 0.02) { HV.idx[name] = Math.floor(Math.random() * HOLDV[name].length); HV.mir[name] = Math.random() < 0.5; return null; }
+  const p = HOLDV[name][HV.idx[name]](A.t);
+  return HV.mir[name] ? mirrorPart(p) : p;
+}
+
+function mix(S, part, w) {     // подмешать части позы с весом w
+  for (const k in part) {
+    const v = part[k];
+    if (typeof v === 'number') S[k] = lerp(S[k], v, w);
+    else for (const j in v) S[k][j] = lerp(S[k][j], v[j], w);
+  }
+}
+const G = { cur: null, queue: [], idleT: 5, talkT: 0, hold: { think: 0, crossed: 0, music: 0, lean: 0 },
+  wasOffended: false, musicOn: false, waved: false, last: {} };
+function play(name) {
+  const g = GEST[name];
+  if (!g) return;
+  const seated = SEATED.includes(A.mode);
+  if ((g.where === 'stand' && seated) || (g.where === 'sit' && !seated)) return;
+  if (G.cur) { if (G.queue.length < 2) G.queue.push(name); return; }
+  const vars = [g, ...(g.v || [])];
+  let i = Math.floor(Math.random() * vars.length);
+  if (vars.length > 1 && i === G.last[name]) i = (i + 1) % vars.length;      // не тот же вариант второй раз подряд
+  G.last[name] = i;
+  // каждый раз чуть иначе: темп, размах и (если в руке нет предмета) другая рука
+  G.cur = { name, variant: i, f: vars[i].f, t: 0, dur: vars[i].dur / rnd(0.85, 1.2), amp: rnd(0.82, 1),
+    mirror: !g.prop && Math.random() < 0.5 };
+  // готовая анимация жеста (wave.fbx, nod.fbx…) — только стоя: клипы Mixamo сняты стоя, сидя она бы «вставала»
+  const clipDur = seated ? 0 : rig.once(name.toLowerCase());
+  if (clipDur) { G.cur.clip = true; G.cur.dur = clipDur; }
+}
+const IDLE_STAND = ['stretch', 'shoulders', 'shift', 'shift', 'lookAround', 'headphones', 'tablet', 'tablet', 'tea', 'tea'];
+const IDLE_SIT = ['lookAround', 'headphones', 'tablet', 'tablet', 'tea', 'tea', 'peek', 'stretch'];
+const pick = (a) => a[Math.floor(Math.random() * a.length)];
+
+function baseClip() {            // имя файла в avatar/anim для текущего состояния; первый найденный из списка
+  const has = (...names) => names.find((n) => rig.hasClip(n)) || null;
+  // свои жесты (планшет, чай…) и позы (обида, музыка) ложатся поверх клипа — см. VRMRig.apply
+  switch (A.mode) {
+    case 'walk': return A.run ? has('run', 'walk') : has('walk');
+    case 'stand':
+      if (st.speaking) return has('talk', 'idle');
+      if (st.thinking) return has('think', 'idle');
+      return has('idle');
+    case 'sit': return has('sit');
+    case 'watch': return has('watch', 'sit');
+    case 'sleep': return has('sleep');
+    case 'fall': return has('fall');
+    case 'drag': return has('drag', 'fall');
+    case 'climb': return has('climb');
+    case 'jump': return has('jump');
+    default: return null;
+  }
+}
+
+function sayGesture(text) {     // жест по смыслу сказанного
+  const t = text.toLowerCase();
+  if (/привет|доброе утро|добрый (день|вечер)|с возвращением|пока\b|спокойной ночи|до завтра/.test(t)) play('wave');
+  else if (/перерыв|отдохн|разомн|прогуля|встань|засиделся/.test(t)) { play('knock'); play('wrist'); }
+  else if (/отлично|здорово|молодец|ура\b|поздравля|получилось/.test(t)) play('hop');
+  else if (/не знаю|понятия не имею|кто его знает|трудно сказать/.test(t)) play('shrug');
+  else if (/^(нет|неа|не думаю)/.test(t)) play('shake');
+  else if (/^(да|ага|конечно|хорошо|ладно|согласна)/.test(t)) play('nod');
+}
+
+// обновляет жесты и подмешивает их в позу S; в W — вес по частям тела (для наложения на готовую анимацию);
+// возвращает предмет в руке
+function gestures(S, dt, W = {}) {
+  const calm = ['stand', 'sit', 'watch'].includes(A.mode);
+  const hold = G.hold, k = 1 - Math.exp(-dt * 5);
+  hold.think = lerp(hold.think, st.thinking && calm ? 1 : 0, k);
+  hold.crossed = lerp(hold.crossed, st.offended && !st.speaking && calm ? 1 : 0, k);
+  hold.lean = lerp(hold.lean, A.mode === 'sit' && st.fg_known && A.sitOn && !st.speaking && !G.cur ? 0.6 : 0, k * 0.4);
+  const music = !!st.music && calm && !st.speaking;
+  if (music && !G.musicOn && !G.cur) { play('headphonesOn'); G.musicOn = true; }
+  if (!st.music) G.musicOn = false;
+  hold.music = lerp(hold.music, music && G.musicOn ? 1 : 0, k);
+  if (G.wasOffended && !st.offended) play('clap');          // помирились
+  G.wasOffended = !!st.offended;
+
+  if (!G.cur && G.queue.length && calm) { const n = G.queue.shift(); play(n); }
+  if (!G.cur && calm && !st.thinking && !st.offended) {
+    if (st.speaking) {
+      G.talkT -= dt;
+      if (G.talkT <= 0) { play(pick(['talkA', 'talkB', 'talkC', 'talkA', 'talkB', 'nod'])); G.talkT = rnd(0.4, 1.4); }
+    } else if (A.mode !== 'watch') {
+      G.idleT -= dt;
+      if (G.idleT <= 0) { play(pick(SEATED.includes(A.mode) ? IDLE_SIT : IDLE_STAND)); G.idleT = rnd(7, 18); }
+    }
+  }
+  const weigh = (part, w) => { for (const k in part) W[k] = Math.max(W[k] || 0, w); };
+  for (const n of ['lean', 'music', 'think', 'crossed']) {
+    const p = holdPose(n, hold[n]);
+    if (p) { mix(S, p, hold[n]); weigh(p, hold[n]); }
+  }
+  let prop = null;
+  if (G.cur) {
+    const c = G.cur, g = GEST[c.name];
+    c.t += dt;
+    if (!calm || c.t >= c.dur) { if (c.clip) rig.endOnce(); G.cur = null; }
+    else {
+      const u = c.t / c.dur, w = bump(u, 0, Math.min(0.2, 0.45 / c.dur), 1 - Math.min(0.2, 0.45 / c.dur), 1);
+      const part = c.mirror ? mirrorPart(c.f(u)) : c.f(u);
+      mix(S, part, w * c.amp);
+      if (!c.clip) weigh(part, w * c.amp);             // жест из готового клипа (wave.fbx…) поверх не кладём
+      if (g.prop && w > 0.5) prop = g.prop;
+    }
+  }
+  return prop;
+}
+
+function think() {
+  if (!active() || A.pinned || BUSY.includes(A.mode)) return;
+  if (fsHere()) return;                               // этим занимается update()
+  if (A.mode === 'watch') { getDown(); return; }
+  if (st.sleepy) return;                              // этим занимается update()
+  if (A.mode === 'sleep') { A.mode = 'stand'; return; }
+  if (st.speaking) return;
+  const ws = wins(), fg = ws.find((w) => w.fg);
+  if (A.mode === 'sit') {
+    const w = ws.find((v) => v.title === A.sitOn);
+    if (!w || Math.random() < 0.3) getDown();
+    else if (Math.random() < 0.4) A.sitStyle = pick(SITS);
+    return;
+  }
+  if (st.fg_known && fg && sitOnWindow(fg)) return;   // открыл Blender, Компас, VS Code — идёт посмотреть
+  if (overlay() && !gameElsewhere()) {
+    const fgMon = others().find((m) => m.id === st.fg_mon);
+    if (st.fg_known && fgMon && Math.random() < 0.6) { leaveTo(fgMon); return; }   // работаешь на другом мониторе
+    if (others().length && Math.random() < 0.08) { leaveTo(others()[Math.floor(Math.random() * others().length)]); return; }
+  }
+  const r = Math.random();
+  if (r < 0.5) goWalk(rnd(...walls()));
+  else if (r < 0.75 && fg) sitOnWindow(fg);
+}
+
+function update(dt) {
+  A.t += dt;
+  if (A.mode !== A.prevMode) { A.prevMode = A.mode; A.seed = Math.random(); }     // новое действие — новый вариант
+  A.stanceT -= dt;
+  if (A.stanceT <= 0) { A.stance = pick(STANCES); A.stanceT = rnd(15, 40); }
+  A.think -= dt;
+  if (A.think <= 0) { think(); A.think = rnd(7, 18); }
+  if (!active()) { if (rig.root.visible) depart(); return; }
+  rig.root.visible = A.mode !== 'away';
+  if (A.mode === 'away') return;                     // ушла на другой монитор, ждём, пока Бина это подтвердит
+  if (fsHere() && !A.pinned && A.mode !== 'watch' && !BUSY.includes(A.mode)) {
+    // игра на весь экран — уходит на другой монитор заниматься своими делами; видео — садится смотреть вместе
+    const other = others()[0];
+    if (st.fg_kind === 'game' && overlay() && other) leaveTo(other); else watchCorner();
+  }
+  if (overlay() && st.fullscreen && st.fg_kind === 'video' && st.fg_mon !== MON && !A.pinned
+      && !BUSY.includes(A.mode)) leaveTo(others().find((m) => m.id === st.fg_mon));
+  if (!fsHere() && A.mode === 'watch') getDown();   // видео закрыто — возвращается
+  if (st.sleepy && !st.fullscreen && A.mode !== 'sleep' && !BUSY.includes(A.mode)) {   // скоро умный сон
+    if (!A.sleepAt) {               // сначала зевает и потягивается, потом садится и засыпает
+      A.sleepAt = A.t + 3.6; A.yawn = 2.6; rig.endOnce(); G.cur = null; play('stretch');
+      if (A.mode !== 'stand') { A.sitOn = null; jumpTo(A.x, ground(), () => { A.mode = 'stand'; }); }
+    } else if (A.t >= A.sleepAt) { A.mode = 'sleep'; A.sitStyle = 'swing'; }
+  }
+  if (!st.sleepy) { A.sleepAt = 0; if (A.mode === 'sleep') A.mode = 'stand'; }
+  const gy = ground();
+  switch (A.mode) {
+    case 'walk': {
+      const dx = A.target.x - A.x;
+      let sp = (A.run ? 260 : 95) * walkStyle().sp * (st.size || 1) * (overlay() ? 1 : 0.6);
+      const nat = rig.gait() * px();          // с готовой анимацией: шаг ног и скорость по экрану — одно и то же
+      if (nat > 0) { const pace = clamp(sp / nat, 0.75, 1.25); sp = nat * pace; rig.setPace(pace); }
+      A.faceTo = Math.sign(dx) * Math.PI / 2;
+      A.x += Math.sign(dx) * Math.min(Math.abs(dx), sp * dt);
+      A.y = gy; A.phase += dt * (A.run ? 11 : 6.5) * Math.sqrt(walkStyle().sp);
+      if (Math.abs(dx) < 2) { const then = A.target.then; A.mode = 'stand'; A.target = null; A.run = false; if (then) then(); }
+      break;
+    }
+    case 'jump': {
+      const j = A.jump; j.t += dt;
+      const k = clamp(j.t / j.dur, 0, 1);
+      A.x = lerp(j.x0, j.x1, k);
+      A.y = lerp(j.y0, j.y1, k) - Math.sin(Math.PI * k) * 60;
+      A.faceTo = j.x1 > j.x0 + 5 ? Math.PI / 2 : j.x1 < j.x0 - 5 ? -Math.PI / 2 : 0;
+      if (k >= 1) { A.jump = null; j.then(); }
+      break;
+    }
+    case 'climb': {
+      const c = A.climb, w = wins().find((v) => v.title === c.title);
+      if (!w) { A.climb = null; A.mode = 'fall'; A.vy = 0; break; }
+      c.t += dt;
+      const hang = Math.min(c.y0, w.t + rig.height * 1.2 * px());
+      if (c.t < c.tHang) A.y = lerp(c.y0, hang, sstep(0, c.tUp, c.t)) - Math.sin(Math.PI * clamp(c.t / c.tUp, 0, 1)) * 14;
+      else A.y = lerp(hang, seatY(w.t), sstep(c.tHang, c.tEnd, c.t));
+      A.faceTo = c.t < c.tEnd - 0.35 ? Math.PI : 0;               // лезет спиной к тебе, наверху поворачивается
+      if (c.t >= c.tEnd) { A.climb = null; sitDown(w.title); }
+      break;
+    }
+    case 'sit': {
+      const w = wins().find((v) => v.title === A.sitOn);
+      if (w) { A.y = seatY(w.t); A.x = clamp(A.x, w.l + 40, w.r - 40); } else getDown();
+      A.faceTo = 0;
+      break;
+    }
+    case 'fall': {
+      A.vy += 2200 * dt; A.y += A.vy * dt;
+      const land = wins().find((w) => A.x > w.l + 30 && A.x < w.r - 30 && A.y >= w.t && A.y - A.vy * dt <= w.t);
+      if (land && land.t > heightPx() * 0.7) { sitDown(land.title); A.y = seatY(land.t); }
+      else if (A.y >= gy) { A.y = gy; A.mode = 'stand'; }
+      break;
+    }
+    case 'watch': A.faceTo = -0.75; break;
+    case 'drag': A.faceTo = 0; break;
+    case 'sleep': A.y = gy; A.faceTo = 0.2; break;
+    default: A.y = gy; A.faceTo = st.offended && !st.speaking ? Math.PI * 0.85 : 0;   // обиделась — отвернулась
+  }
+  if (st.speaking && !['walk', 'jump', 'watch', 'climb'].includes(A.mode)) A.faceTo = 0;
+  A.face = lerp(A.face, A.faceTo, 1 - Math.exp(-dt * 6));
+
+  // моргание (как в Project AIRI): веко закрывается и открывается по синусу за 0,2 с, пауза 1–6 с;
+  // иногда двойное моргание. Зевота ночью
+  A.blinkT -= dt;
+  if (A.blinkP == null && A.blinkT <= 0) A.blinkP = 0;
+  if (A.blinkP != null) {
+    A.blinkP += dt / 0.2;
+    A.blink = Math.sin(Math.PI * Math.min(1, A.blinkP));
+    if (A.blinkP >= 1) {
+      A.blinkP = null; A.blink = 0;
+      A.blinkT = Math.random() < 0.15 ? 0.12 : rnd(1, 6);   // двойное моргание — у людей это обычное дело
+    }
+  }
+  if (st.night && Math.random() < dt / 90) A.yawn = 1.6;
+  A.yawn = Math.max(0, A.yawn - dt);
+
+  // куда смотреть: на курсор рядом, иначе на тебя (или на экран, если смотрит игру)
+  const k = px(), headY = innerHeight - (A.y - heightPx() * 0.93);
+  const look = new THREE.Vector3(A.x, headY, 900);
+  if (A.mode === 'watch') look.set(innerWidth * 0.45, innerHeight * 0.55, 300);
+  else {
+    const c = cursorLocal();
+    if (c) { const cx = c[0], cy = innerHeight - c[1]; if (Math.hypot(cx - A.x, cy - headY) < 420) look.set(cx, cy, 400); }
+  }
+  // саккады (как в Project AIRI): взгляд не прилипает к точке, а чуть перескакивает вокруг неё
+  // с человеческими паузами между скачками (0,8–4 с, чаще около 1–2 с)
+  A.sacT = (A.sacT ?? 0) - dt;
+  if (A.sacT <= 0) {
+    A.sac = [rnd(-25, 25), rnd(-18, 18)];
+    A.sacT = saccadeInterval();
+  }
+  if (A.sac && A.mode !== 'sleep') look.x += A.sac[0], look.y += A.sac[1];
+  const mood = st.offended ? 'angry' : st.night ? 'relaxed' : (A.mode === 'watch' || st.speaking) ? 'happy' : null;
+  const talk = st.speaking ? 0.25 + 0.55 * Math.abs(Math.sin(A.t * 11) * Math.sin(A.t * 4.3)) : 0;
+  const S = basePose(), W = {};
+  const prop = gestures(S, dt, W);
+  if (['stand', 'jump'].includes(A.mode)) {      // согнула ноги — таз опускается, ступни остаются на земле
+    const drop = (l) => 0.4 * (1 - Math.cos(l.fwd)) + 0.4 * (1 - Math.cos(l.knee - l.fwd));
+    S.dy -= Math.min(drop(S.legL), drop(S.legR)) * (rig.height / 1.6);
+  }
+  rig.setProp(prop);
+  // готовые анимации (если положены в avatar/anim) заменяют свои позы для этого состояния
+  rig.setClip(baseClip());
+  rig.apply(S, {
+    t: A.t, blink: A.mode === 'sleep' ? 1 : Math.max(A.blink, A.yawn > 0 ? 0.8 : 0),
+    mouth: Math.max(talk, A.yawn > 0 ? 0.7 : 0), mood, lookAt: look,
+  }, dt, W);
+  rig.root.scale.setScalar(k);
+  rig.syncSpring(k);
+  // с готовой анимацией своя поза (и её S.dy) не применяется; сидя — таз на краю окна, как у своих поз
+  // (подпрыгнуть поверх клипа — hop, музыка — можно: тогда берём dy своей позы)
+  const dy = rig.clip ? (SEATED.includes(A.mode) ? rig.clipLift() : (W.dy ? S.dy : 0)) : S.dy;
+  const nx = A.x, ny = innerHeight - A.y + dy * k;
+  // скачок (первый кадр, переход на другой монитор, смена размера): физику волос и плаща — в покой, без рывка
+  if (rig.vrm && rig.vrm.springBoneManager &&
+      (!rig.placed || Math.hypot(nx - rig.root.position.x, ny - rig.root.position.y) > heightPx() * 0.6)) {
+    rig.root.position.set(nx, ny, 0); rig.root.updateMatrixWorld(true);
+    rig.vrm.springBoneManager.reset();
+  }
+  rig.placed = true;
+  rig.root.position.set(nx, ny, 0);
+  rig.root.rotation.y = A.face;
+  rig.root.rotation.z = 0;
+  if (overlay() && A.mode !== 'drag') { const c = cursorLocal(); A.overHer = !!c && onHer(c[0], c[1]); }
+  renderer.domElement.style.opacity = A.overHer && overlay() && A.mode !== 'drag' ? 0.45 : 1;
+  placeBubble();
+}
+
+// ---------- облачко с текстом ----------
+let bubbleUntil = 0;
+function say(text) {
+  const b = $('bubble');
+  b.textContent = text.length > 220 ? text.slice(0, 217) + '…' : text;
+  b.style.display = 'block';
+  bubbleUntil = performance.now() + Math.max(3500, text.length * 65);
+}
+function placeBubble() {
+  const b = $('bubble');
+  if (b.style.display === 'none') return;
+  if (performance.now() > bubbleUntil && !st.speaking) { b.style.display = 'none'; return; }
+  const top = A.y - heightPx() * (['sit', 'watch', 'sleep'].includes(A.mode) ? 0.62 : 1.02) - b.offsetHeight - 8;
+  b.style.left = clamp(A.x - b.offsetWidth / 2, 6, innerWidth - b.offsetWidth - 6) + 'px';
+  b.style.top = clamp(top, 6, innerHeight - b.offsetHeight - 6) + 'px';
+}
+
+// ---------- мышь: навести, щёлкнуть, перетащить, меню ----------
+function onHer(x, y) {
+  const h = heightPx(), sitting = ['sit', 'watch', 'sleep'].includes(A.mode);
+  const top = A.y - h * (sitting ? 0.6 : 1), bottom = sitting ? A.y - h * 0.45 + h * 0.5 : A.y;
+  return x > A.x - h * 0.2 && x < A.x + h * 0.2 && y > top && y < bottom;
+}
+let press = null;
+// оболочка Electron спрашивает 30 раз в секунду: ловить ли мышь в этой точке (иначе клики уходят окнам под Биной)
+window.__hit = (x, y) => {
+  if (press || A.mode === 'drag') return true;
+  for (const id of ['ask', 'menu']) {
+    const el = $(id);
+    if (el.style.display === 'block') {
+      const r = el.getBoundingClientRect();
+      if (x >= r.left - 4 && x <= r.right + 4 && y >= r.top - 4 && y <= r.bottom + 4) return true;
+    }
+  }
+  return !!rig && active() && A.mode !== 'away' && onHer(x, y);
+};
+addEventListener('blur', () => { $('menu').style.display = 'none'; $('ask').style.display = 'none'; });   // щёлкнули мимо
+addEventListener('pointermove', (e) => {
+  A.overHer = onHer(e.clientX, e.clientY);
+  if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 6 && A.mode !== 'drag') {
+    A.mode = 'drag'; A.sitOn = null; A.jump = null;
+  }
+  if (A.mode === 'drag') { A.x = e.clientX; A.y = e.clientY + heightPx() * 0.75; A.climb = null; rig.endOnce(); G.cur = null; }
+});
+addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || e.target.closest('#ask, #menu')) return;
+  $('menu').style.display = 'none';
+  if (onHer(e.clientX, e.clientY)) {
+    press = { x: e.clientX, y: e.clientY };
+    try { renderer.domElement.setPointerCapture(e.pointerId); } catch (err) { /* без захвата тоже работает */ }
+  }
+});
+addEventListener('pointerup', (e) => {
+  if (!press) return;
+  if (A.mode === 'drag') {
+    const out = e.clientX < 0 || e.clientX >= innerWidth || e.clientY < 0 || e.clientY >= innerHeight;
+    const m = myMon(), k = ratio();
+    const gx = overlay() ? m.l + e.clientX * k : 0, gy = overlay() ? m.t + (e.clientY + heightPx() * 0.75) * k : 0;
+    const target = out && overlay() ? others().find((o) => gx >= o.l && gx < o.r && m.t + e.clientY * k >= o.t
+                                                          && m.t + e.clientY * k < o.b) : null;
+    if (target) {   // перетащили на другой монитор
+      A.mode = 'away';
+      fetch('/api/avatar/move', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ to: target.id, side: 'drop', x: gx, y: gy }) });
+    } else { A.mode = 'fall'; A.vy = 0; A.think = rnd(10, 20); }
+  }
+  else openAsk();
+  press = null;
+});
+addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  if (!onHer(e.clientX, e.clientY)) return;
+  const m = $('menu');
+  m.querySelector('[data-a=pin]').textContent = A.pinned ? 'Гуляй' : 'Сиди здесь';
+  m.style.left = clamp(e.clientX, 4, innerWidth - 190) + 'px';
+  m.style.top = clamp(e.clientY - 90, 4, innerHeight - 110) + 'px';
+  m.style.display = 'block';
+});
+$('menu').addEventListener('click', (e) => {
+  const a = e.target.dataset.a;
+  $('menu').style.display = 'none';
+  if (a === 'ask') openAsk();
+  if (a === 'pin') A.pinned = !A.pinned;
+  if (a === 'hide') fetch('/api/avatar/hide', { method: 'POST' });
+});
+
+function openAsk() {
+  const box = $('ask');
+  box.style.display = 'block';
+  box.style.left = clamp(A.x - 140, 6, innerWidth - 290) + 'px';
+  box.style.top = clamp(A.y - heightPx() * 1.1 - 50, 6, innerHeight - 50) + 'px';
+  $('askInput').focus();
+}
+$('askInput').addEventListener('keydown', async (e) => {
+  if (e.key === 'Escape') { $('ask').style.display = 'none'; return; }
+  if (e.key !== 'Enter' || !e.target.value.trim()) return;
+  const text = e.target.value.trim();
+  e.target.value = '';
+  $('ask').style.display = 'none';
+  say('…');
+  try {
+    const r = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                         body: JSON.stringify({ text }) });
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = '', answer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split('\n'); buf = lines.pop();
+      for (const l of lines) {
+        if (!l.trim()) continue;
+        const ev = JSON.parse(l);
+        if (ev.t === 'token') { answer += ev.v; say(answer); }
+      }
+    }
+  } catch (err) { say('[не получилось: ' + err + ']'); }
+});
+
+// ---------- запуск ----------
+(async () => {
+  try { st = await (await fetch('/api/avatar/state?since=0')).json(); seq = st.seq; } catch (e) {}
+  document.body.classList.toggle('box', st.mode !== 'overlay');
+  rig = await loadRig(st.has_model);
+  if (!st.has_model) { $('hint').style.display = st.mode === 'overlay' ? 'none' : 'block'; }
+  scene.add(rig.root);
+  A.y = ground();
+  A.x = walls()[1] - 40;
+  if (!active()) depart();
+  poll();
+  const clock = new THREE.Clock();
+  renderer.setAnimationLoop(() => {
+    const dt = Math.min(clock.getDelta(), 0.1);
+    update(dt);
+    renderer.render(scene, camera);
+  });
+})();
+</script>
+</body>
+</html>

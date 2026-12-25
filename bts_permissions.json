@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "description": "Локальные разрешения BTS. Включены операции чтения и открытие программ, сайтов и файлов по явной просьбе пользователя (system.open).",
+  "tools": {
+    "system.info": {
+      "enabled": true,
+      "permission": "read"
+    },
+    "files.roots": {
+      "enabled": true,
+      "permission": "read"
+    },
+    "sandbox.info": {
+      "enabled": true,
+      "permission": "read"
+    },
+    "files.search": {
+      "enabled": true,
+      "permission": "read"
+    },
+    "system.open": {
+      "enabled": true,
+      "permission": "open"
+    }
+  }
+}
