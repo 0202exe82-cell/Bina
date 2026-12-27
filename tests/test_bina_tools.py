@@ -14,7 +14,7 @@ class BinaToolsTests(unittest.TestCase):
 
     def test_search_finds_name_in_allowed_root(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()  # как allowed_roots(): без коротких имён Windows (RUNNER~1)
             (root / "project-settings.json").write_text("{}", encoding="utf-8")
             with patch.object(bina_tools, "allowed_roots", return_value=[root]):
                 result = bina_tools.file_search("settings")
@@ -23,7 +23,7 @@ class BinaToolsTests(unittest.TestCase):
 
     def test_search_does_not_follow_symlink_directory(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
-            root = Path(tmp)
+            root = Path(tmp).resolve()  # как allowed_roots(): без коротких имён Windows (RUNNER~1)
             outside_root = Path(outside)
             (outside_root / "secret-target.txt").write_text("secret", encoding="utf-8")
             link = root / "outside-link"
