@@ -28,8 +28,8 @@ jobs:
       - name: Архив без личных данных
         run: |
           $dist = "build/dist/Bina"
-          .build-venv/Scripts/python.exe -m pip install pip-licenses
-          .build-venv/Scripts/pip-licenses.exe --with-urls --with-license-file --no-license-path --format=plain-vertical --output-file "$dist/licenses-python.txt"
+          .build-venv/Scripts/python.exe tools/licenses.py "$dist/licenses-python.txt"
+          if ($LASTEXITCODE -ne 0) { throw "Список лицензий не собран" }
           Copy-Item LICENSE, THIRD_PARTY.md, README.md, README.en.md $dist
           7z a -tzip Bina-windows.zip "./$dist"
           Get-Item Bina-windows.zip | Select-Object Name, Length
